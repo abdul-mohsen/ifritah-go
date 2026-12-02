@@ -1,5 +1,6 @@
 *.sh
 !.github/scripts/validate-version.sh
+!scripts/test-zatca-onboard-availability.sh
 .env
 web-service-gin
 pkg/db/gen/*

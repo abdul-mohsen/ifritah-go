@@ -456,11 +456,12 @@ func (h *handler) OnboardBranchZatca(c *gin.Context) {
 
 	if err := h.pub.OnboardBranch(int64(branchID), otp); err != nil {
 		writeOnboardError(c, err)
+		return
 	}
 }
 
-// writeOnboardError answers a failed onboarding request. A refusal is 422 with the daemon's reason, and a daemon that does not
-// answer is 503.
+// writeOnboardError answers a failed onboarding request. A refusal is 422 with the daemon's reason, and an unavailable,
+// unauthenticated, or unresponsive ZATCA/NATS service is 503 with a JSON detail message.
 func writeOnboardError(c *gin.Context, err error) {
 	var rejected *OnboardRejectedError
 	switch {
@@ -472,8 +473,14 @@ func writeOnboardError(c *gin.Context, err error) {
 	case errors.Is(err, nats.ErrTimeout):
 		log.Printf("ZATCA onboarding timed out waiting for NATS responder: %v", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"detail": "ZATCA daemon did not respond before the onboarding request timed out"})
+	case isNATSAuthError(err):
+		log.Printf("ZATCA onboarding NATS authentication failed: %v", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"detail": "ZATCA service NATS authentication failed"})
+	case isNATSUnavailableError(err):
+		log.Printf("ZATCA onboarding NATS connection unavailable: %v", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"detail": "ZATCA service is currently unavailable; please try again once the ZATCA daemon is running"})
 	default:
 		log.Printf("onboarding request failed: %v", err)
-		c.Status(http.StatusInternalServerError)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to submit ZATCA onboarding request"})
 	}
 }

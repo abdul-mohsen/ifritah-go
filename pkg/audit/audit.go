@@ -258,7 +258,7 @@ func diffValues(prefix string, oldVal, newVal any, out *[]string) {
 }
 
 func unionKeys(a, b map[string]any) []string {
-	seen := make(map[string]struct{}, len(a)+len(b))
+	seen := make(map[string]struct{})
 	for k := range a {
 		seen[k] = struct{}{}
 	}

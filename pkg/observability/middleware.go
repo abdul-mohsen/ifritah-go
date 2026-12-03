@@ -118,24 +118,24 @@ func StructuredLoggerMiddleware() gin.HandlerFunc {
 
 		attrs := []slog.Attr{
 			slog.String("event_type", "http.request.completed"),
-			slog.String("service", ServiceName()),
-			slog.String("tenant_id", TenantIDFromContext(ctx)),
-			slog.String("db_name", DBNameFromContext(ctx)),
-			slog.String("request_id", RequestIDFromContext(ctx)),
-			slog.String("trace_id", TraceIDFromContext(ctx)),
-			slog.String("span_id", SpanIDFromContext(ctx)),
-			slog.String("method", c.Request.Method),
-			slog.String("route", logRoute),
+			slog.String("service", sanitizeLogField(ServiceName())),
+			slog.String("tenant_id", sanitizeLogField(TenantIDFromContext(ctx))),
+			slog.String("db_name", sanitizeLogField(DBNameFromContext(ctx))),
+			slog.String("request_id", sanitizeLogField(RequestIDFromContext(ctx))),
+			slog.String("trace_id", sanitizeLogField(TraceIDFromContext(ctx))),
+			slog.String("span_id", sanitizeLogField(SpanIDFromContext(ctx))),
+			slog.String("method", sanitizeLogField(c.Request.Method)),
+			slog.String("route", sanitizeLogField(logRoute)),
 			slog.Int("status", status),
 			slog.Int64("duration_ms", duration.Milliseconds()),
-			slog.String("error_code", errorCode),
+			slog.String("error_code", sanitizeLogField(errorCode)),
 		}
 		if hasUserID {
 			attrs = append(attrs, slog.Int64("user_id", userID))
 		} else {
 			attrs = append(attrs, slog.Any("user_id", nil))
 		}
-		attrs = append(attrs, slog.String("user_role", userRole))
+		attrs = append(attrs, slog.String("user_role", sanitizeLogField(userRole)))
 		if hasBranchID {
 			attrs = append(attrs, slog.Uint64("branch_id", branchID))
 		} else {
@@ -163,7 +163,7 @@ func RecoveryMiddleware() gin.HandlerFunc {
 				c.Set(ginKeyErrorCode, "internal_panic")
 				c.Request = c.Request.WithContext(WithErrorCode(ctx, "internal_panic"))
 
-				panicMsg := RedactString(fmt.Sprint(r))
+				panicMsg := sanitizeLogField(RedactString(fmt.Sprint(r)))
 				span := trace.SpanFromContext(ctx)
 				if span != nil && span.IsRecording() {
 					span.SetStatus(codes.Error, "panic recovered")
@@ -172,16 +172,16 @@ func RecoveryMiddleware() gin.HandlerFunc {
 
 				slog.ErrorContext(ctx, "http_panic_recovered",
 					slog.String("event_type", "http.panic_recovered"),
-					slog.String("service", ServiceName()),
-					slog.String("tenant_id", TenantIDFromContext(ctx)),
-					slog.String("db_name", DBNameFromContext(ctx)),
-					slog.String("request_id", RequestIDFromContext(ctx)),
-					slog.String("trace_id", TraceIDFromContext(ctx)),
-					slog.String("span_id", SpanIDFromContext(ctx)),
-					slog.String("method", c.Request.Method),
-					slog.String("route", c.FullPath()),
+					slog.String("service", sanitizeLogField(ServiceName())),
+					slog.String("tenant_id", sanitizeLogField(TenantIDFromContext(ctx))),
+					slog.String("db_name", sanitizeLogField(DBNameFromContext(ctx))),
+					slog.String("request_id", sanitizeLogField(RequestIDFromContext(ctx))),
+					slog.String("trace_id", sanitizeLogField(TraceIDFromContext(ctx))),
+					slog.String("span_id", sanitizeLogField(SpanIDFromContext(ctx))),
+					slog.String("method", sanitizeLogField(c.Request.Method)),
+					slog.String("route", sanitizeLogField(c.FullPath())),
 					slog.String("panic", panicMsg),
-					slog.String("stack", RedactString(string(debug.Stack()))),
+					slog.String("stack", sanitizeLogField(RedactString(string(debug.Stack())))),
 				)
 
 				if !c.Writer.Written() {
@@ -198,6 +198,12 @@ func RecoveryMiddleware() gin.HandlerFunc {
 		}()
 		c.Next()
 	}
+}
+
+var logLineSanitizer = strings.NewReplacer("\r", "", "\n", "")
+
+func sanitizeLogField(s string) string {
+	return logLineSanitizer.Replace(s)
 }
 
 func sanitizeRequestID(raw string) string {

@@ -1,14 +1,24 @@
 package handlers
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nats-io/nats.go"
@@ -167,6 +177,12 @@ func TestOnboardReplyRefusalIsReportedWithTheDaemonsReason(t *testing.T) {
 }
 
 func TestOnboardingErrorsReachTheOperatorWithTheirStatus(t *testing.T) {
+	const (
+		wantUnavailableDetail = "ZATCA service is currently unavailable; please try again once the ZATCA daemon is running"
+		wantAuthDetail        = "ZATCA service NATS authentication failed"
+		wantInternalDetail    = "failed to submit ZATCA onboarding request"
+	)
+
 	cases := map[string]struct {
 		err        error
 		status     int
@@ -187,7 +203,71 @@ func TestOnboardingErrorsReachTheOperatorWithTheirStatus(t *testing.T) {
 			status:     http.StatusServiceUnavailable,
 			wantDetail: "ZATCA daemon did not respond before the onboarding request timed out",
 		},
-		"anything else": {err: errors.New("connection reset"), status: http.StatusInternalServerError},
+		"nats authorization violation": {
+			err:        nats.ErrAuthorization,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantAuthDetail,
+		},
+		"nats reconnecting with auth error": {
+			err:        fmt.Errorf("onboarding request: %w", wrapNATSAuthContext(nats.ErrConnectionReconnecting, nats.ErrAuthorization)),
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantAuthDetail,
+		},
+		"nats auth expired": {
+			err:        nats.ErrAuthExpired,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantAuthDetail,
+		},
+		"nats auth revoked": {
+			err:        nats.ErrAuthRevoked,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantAuthDetail,
+		},
+		"nats permission violation": {
+			err:        nats.ErrPermissionViolation,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantAuthDetail,
+		},
+		"nats disconnected": {
+			err:        nats.ErrDisconnected,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantUnavailableDetail,
+		},
+		"nats reconnecting": {
+			err:        nats.ErrConnectionReconnecting,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantUnavailableDetail,
+		},
+		"nats closed": {
+			err:        nats.ErrConnectionClosed,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantUnavailableDetail,
+		},
+		"nats draining": {
+			err:        nats.ErrConnectionDraining,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantUnavailableDetail,
+		},
+		"nats no servers": {
+			err:        nats.ErrNoServers,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantUnavailableDetail,
+		},
+		"nats reconnect buffer exceeded": {
+			err:        nats.ErrReconnectBufExceeded,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantUnavailableDetail,
+		},
+		"nats invalid connection": {
+			err:        nats.ErrInvalidConnection,
+			status:     http.StatusServiceUnavailable,
+			wantDetail: wantUnavailableDetail,
+		},
+		"anything else": {
+			err:        errors.New("connection reset"),
+			status:     http.StatusInternalServerError,
+			wantDetail: wantInternalDetail,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -197,15 +277,383 @@ func TestOnboardingErrorsReachTheOperatorWithTheirStatus(t *testing.T) {
 			if c.Writer.Status() != tc.status {
 				t.Fatalf("status = %d; want %d", c.Writer.Status(), tc.status)
 			}
-			if tc.wantDetail != "" {
-				var response map[string]string
-				if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-					t.Fatalf("decode response: %v", err)
-				}
-				if response["detail"] != tc.wantDetail {
-					t.Fatalf("detail = %q; want %q", response["detail"], tc.wantDetail)
-				}
+			var response map[string]string
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatalf("decode response: %v (body=%q)", err, recorder.Body.String())
+			}
+			if response["detail"] != tc.wantDetail {
+				t.Fatalf("detail = %q; want %q", response["detail"], tc.wantDetail)
 			}
 		})
+	}
+}
+
+func TestOnboardBranchZatcaReturns503WhenPublisherIsNilOrClosed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	callHandler := func(pub *ZatcaPublisher) *httptest.ResponseRecorder {
+		h := handler{pub: pub}
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Params = gin.Params{{Key: "id", Value: "7"}}
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v2/branch/7/zatca/onboard", bytes.NewBufferString(`{"otp":"123456"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		h.OnboardBranchZatca(c)
+		return recorder
+	}
+
+	t.Run("nil publisher", func(t *testing.T) {
+		recorder := callHandler(nil)
+		if recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d; want %d (body=%q)", recorder.Code, http.StatusServiceUnavailable, recorder.Body.String())
+		}
+		var response map[string]string
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if response["detail"] == "" {
+			t.Fatal("expected non-empty JSON detail")
+		}
+	})
+
+	t.Run("closed publisher", func(t *testing.T) {
+		addr := reserveUnusedLoopbackAddr(t)
+		p, err := newZATCAPublisher("nats://"+addr, "acme_db", "acme", "", "", nats.ReconnectWait(50*time.Millisecond), nats.ReconnectJitter(0, 0))
+		if err != nil {
+			t.Fatalf("newZATCAPublisher: %v", err)
+		}
+		p.Close()
+
+		recorder := callHandler(p)
+		if recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d; want %d (body=%q)", recorder.Code, http.StatusServiceUnavailable, recorder.Body.String())
+		}
+		var response map[string]string
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if response["detail"] == "" {
+			t.Fatal("expected non-empty JSON detail")
+		}
+	})
+}
+
+func TestOnboardBranchFailsFastAndDoesNotReplayOTPWhileNATSIsDown(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	addr := reserveUnusedLoopbackAddr(t)
+
+	p, err := newZATCAPublisher("nats://"+addr, "acme_db", "acme", "", "", nats.ReconnectWait(25*time.Millisecond), nats.ReconnectJitter(0, 0))
+	if err != nil {
+		t.Fatalf("newZATCAPublisher: %v", err)
+	}
+	defer p.Close()
+
+	// Calling OnboardBranch while NATS is down must fail fast without waiting for onboardTimeout.
+	start := time.Now()
+	err = p.OnboardBranch(7, "123456")
+	elapsed := time.Since(start)
+	if !errors.Is(err, nats.ErrConnectionReconnecting) {
+		t.Fatalf("OnboardBranch while NATS down = %v; want wrapped ErrConnectionReconnecting", err)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("OnboardBranch took %s while NATS down; want fail-fast (< 1s)", elapsed)
+	}
+
+	// Verify HTTP handler maps it to 503 JSON quickly as well.
+	h := handler{pub: p}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Params = gin.Params{{Key: "id", Value: "7"}}
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v2/branch/7/zatca/onboard", bytes.NewBufferString(`{"otp":"123456"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	h.OnboardBranchZatca(c)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("handler status = %d; want 503 (body=%q)", recorder.Code, recorder.Body.String())
+	}
+
+	// Bring a NATS server up on the same address; no previously failed OTP may be replayed.
+	srv := startFakeNATSServer(t, addr, `{"accepted":true}`)
+	defer srv.Close()
+
+	waitForCondition(t, 3*time.Second, func() bool { return p.nc.IsConnected() }, "NATS client did not connect after server came up")
+	time.Sleep(100 * time.Millisecond)
+
+	if pubs := srv.published(); len(pubs) != 0 {
+		t.Fatalf("stale OTP request was replayed after reconnect: %+v", pubs)
+	}
+
+	// Once connected, a fresh onboarding request succeeds normally.
+	if err := p.OnboardBranch(7, "654321"); err != nil {
+		t.Fatalf("OnboardBranch after reconnect = %v; want nil", err)
+	}
+	pubs := srv.published()
+	if len(pubs) != 1 || pubs[0].subject != "control.zatca.onboard.acme_db.7" {
+		t.Fatalf("published after reconnect = %+v; want 1 publish to control.zatca.onboard.acme_db.7", pubs)
+	}
+	var req OnboardRequest
+	if err := json.Unmarshal(pubs[0].payload, &req); err != nil {
+		t.Fatalf("unmarshal published request: %v", err)
+	}
+	if req.OTP != "654321" {
+		t.Fatalf("published OTP = %q; want 654321", req.OTP)
+	}
+}
+
+func TestPublishFailsFastWhileNATSIsDownWithoutBuffering(t *testing.T) {
+	addr := reserveUnusedLoopbackAddr(t)
+
+	p, err := newZATCAPublisher("nats://"+addr, "acme_db", "acme", "", "", nats.ReconnectWait(25*time.Millisecond), nats.ReconnectJitter(0, 0))
+	if err != nil {
+		t.Fatalf("newZATCAPublisher: %v", err)
+	}
+	defer p.Close()
+
+	start := time.Now()
+	err = p.Publish("zatca.bill.acme_db.7", []byte(`{"id":42}`), "9b1d2c3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e")
+	elapsed := time.Since(start)
+	if !errors.Is(err, nats.ErrConnectionReconnecting) {
+		t.Fatalf("Publish while NATS down = %v; want wrapped ErrConnectionReconnecting", err)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("Publish took %s while NATS down; want fail-fast (< 1s)", elapsed)
+	}
+
+	srv := startFakeNATSServer(t, addr, "")
+	defer srv.Close()
+
+	waitForCondition(t, 3*time.Second, func() bool { return p.nc.IsConnected() }, "NATS client did not connect after server came up")
+	time.Sleep(100 * time.Millisecond)
+
+	if pubs := srv.published(); len(pubs) != 0 {
+		t.Fatalf("disconnected outbox publish was buffered and flushed on reconnect: %+v", pubs)
+	}
+}
+
+func TestNewZATCAPublisherRecoversAfterTransientAuthError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	srv := startFakeNATSServer(t, "127.0.0.1:0", `{"accepted":true}`)
+	defer srv.Close()
+	srv.rejectAuth.Store(true)
+
+	p, err := newZATCAPublisher("nats://"+srv.addr, "acme_db", "acme", "zatca_daemon", "secret", nats.ReconnectWait(25*time.Millisecond), nats.ReconnectJitter(0, 0))
+	if err != nil {
+		t.Fatalf("newZATCAPublisher with transient auth rejection = %v; want non-fatal startup", err)
+	}
+	defer p.Close()
+
+	// Wait for at least 3 rejected attempts (nats.go defaults to permanently closing on the 2nd)
+	// and for the client to record the auth error.
+	waitForCondition(t, 3*time.Second, func() bool {
+		return srv.authRejects.Load() >= 3 && errors.Is(p.nc.LastError(), nats.ErrAuthorization)
+	}, "expected at least 3 rejected NATS auth attempts with recorded ErrAuthorization")
+	if status := p.nc.Status(); status == nats.CLOSED {
+		t.Fatalf("NATS connection permanently closed after auth errors (status=%v); IgnoreAuthErrorAbort should keep reconnecting", status)
+	}
+
+	err = p.OnboardBranch(7, "123456")
+	if !errors.Is(err, nats.ErrAuthorization) {
+		t.Fatalf("OnboardBranch during NATS auth failure = %v; want wrapped ErrAuthorization", err)
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	writeOnboardError(c, err)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503", recorder.Code)
+	}
+	var response map[string]string
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response["detail"] != "ZATCA service NATS authentication failed" {
+		t.Fatalf("detail = %q; want auth failure detail", response["detail"])
+	}
+
+	// Allow authentication and confirm automatic recovery without recreating the publisher.
+	srv.rejectAuth.Store(false)
+	waitForCondition(t, 3*time.Second, func() bool { return p.nc.IsConnected() }, "NATS client did not recover after auth became valid")
+
+	if err := p.OnboardBranch(7, "654321"); err != nil {
+		t.Fatalf("OnboardBranch after auth recovery = %v; want nil", err)
+	}
+}
+
+func reserveUnusedLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, check func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal(msg)
+}
+
+type fakeNATSPub struct {
+	subject string
+	payload []byte
+}
+
+type fakeNATSServer struct {
+	ln           net.Listener
+	addr         string
+	onboardReply string
+	rejectAuth   atomic.Bool
+	authRejects  atomic.Int32
+
+	mu    sync.Mutex
+	pubs  []fakeNATSPub
+	conns map[net.Conn]struct{}
+	wg    sync.WaitGroup
+}
+
+func startFakeNATSServer(t *testing.T, addr, onboardReply string) *fakeNATSServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen fake NATS on %s: %v", addr, err)
+	}
+	s := &fakeNATSServer{
+		ln:           ln,
+		addr:         ln.Addr().String(),
+		onboardReply: onboardReply,
+		conns:        make(map[net.Conn]struct{}),
+	}
+	s.wg.Add(1)
+	go s.acceptLoop()
+	return s
+}
+
+func (s *fakeNATSServer) Close() {
+	_ = s.ln.Close()
+	s.mu.Lock()
+	for c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
+func (s *fakeNATSServer) published() []fakeNATSPub {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]fakeNATSPub, len(s.pubs))
+	copy(out, s.pubs)
+	return out
+}
+
+func (s *fakeNATSServer) acceptLoop() {
+	defer s.wg.Done()
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
+		s.wg.Add(1)
+		go s.serveConn(conn)
+	}
+}
+
+func (s *fakeNATSServer) serveConn(conn net.Conn) {
+	defer s.wg.Done()
+	defer func() {
+		_ = conn.Close()
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+	}()
+
+	info := fmt.Sprintf("INFO {\"server_id\":\"TEST\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"auth_required\":%t}\r\n", s.rejectAuth.Load())
+	if _, err := io.WriteString(conn, info); err != nil {
+		return
+	}
+
+	r := bufio.NewReader(conn)
+	var inboxSID string
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		line = strings.TrimRight(line, "\r\n")
+		switch {
+		case strings.HasPrefix(line, "CONNECT"):
+			if s.rejectAuth.Load() {
+				s.authRejects.Add(1)
+				_, _ = io.WriteString(conn, "-ERR 'Authorization Violation'\r\n")
+				return
+			}
+		case line == "PING":
+			if _, err := io.WriteString(conn, "PONG\r\n"); err != nil {
+				return
+			}
+		case strings.HasPrefix(line, "SUB "):
+			fields := strings.Fields(line)
+			if len(fields) >= 3 && strings.HasPrefix(fields[1], "_INBOX.") {
+				inboxSID = fields[len(fields)-1]
+			}
+		case strings.HasPrefix(line, "PUB "):
+			fields := strings.Fields(line)
+			if len(fields) < 3 {
+				return
+			}
+			subj := fields[1]
+			var reply string
+			sizeIdx := 2
+			if len(fields) == 4 {
+				reply = fields[2]
+				sizeIdx = 3
+			}
+			n, err := strconv.Atoi(fields[sizeIdx])
+			if err != nil {
+				return
+			}
+			buf := make([]byte, n+2)
+			if _, err := io.ReadFull(r, buf); err != nil {
+				return
+			}
+			payload := append([]byte(nil), buf[:n]...)
+			s.mu.Lock()
+			s.pubs = append(s.pubs, fakeNATSPub{subject: subj, payload: payload})
+			s.mu.Unlock()
+			if reply != "" && s.onboardReply != "" && inboxSID != "" && strings.HasPrefix(subj, "control.zatca.onboard.") {
+				msg := fmt.Sprintf("MSG %s %s %d\r\n%s\r\n", reply, inboxSID, len(s.onboardReply), s.onboardReply)
+				if _, err := io.WriteString(conn, msg); err != nil {
+					return
+				}
+			}
+		case strings.HasPrefix(line, "HPUB "):
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				return
+			}
+			subj := fields[1]
+			n, err := strconv.Atoi(fields[len(fields)-1])
+			if err != nil {
+				return
+			}
+			buf := make([]byte, n+2)
+			if _, err := io.ReadFull(r, buf); err != nil {
+				return
+			}
+			payload := append([]byte(nil), buf[:n]...)
+			s.mu.Lock()
+			s.pubs = append(s.pubs, fakeNATSPub{subject: subj, payload: payload})
+			s.mu.Unlock()
+		}
 	}
 }

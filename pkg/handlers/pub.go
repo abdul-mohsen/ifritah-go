@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -75,14 +76,21 @@ type ZatcaPublisher struct {
 // tenantKey is company.tenant_key, as LoadTenantKey reads it. A NATS server that is down at startup does not
 // stop the backend. The connection keeps retrying, and the outbox keeps the events until they are published.
 func NewZATCAPublisher(tenantKey string) (*ZatcaPublisher, error) {
-	natsURL := env("NATS_URL", "nats://localhost:4222")
-	dbName := env("DBNAME", "")
+	return newZATCAPublisher(
+		env("NATS_URL", "nats://localhost:4222"),
+		env("DBNAME", ""),
+		tenantKey,
+		os.Getenv("NATS_USER"),
+		os.Getenv("NATS_PASSWORD"),
+	)
+}
 
+func newZATCAPublisher(natsURL, dbName, tenantKey, user, password string, extraOpts ...nats.Option) (*ZatcaPublisher, error) {
 	if dbName == "" {
 		return nil, fmt.Errorf("DBNAME env var is required")
 	}
 
-	authOptions, err := natsAuthOptions(os.Getenv("NATS_USER"), os.Getenv("NATS_PASSWORD"))
+	authOptions, err := natsAuthOptions(user, password)
 	if err != nil {
 		return nil, err
 	}
@@ -90,20 +98,34 @@ func NewZATCAPublisher(tenantKey string) (*ZatcaPublisher, error) {
 		nats.RetryOnFailedConnect(true),
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(10*time.Second),
-		nats.ReconnectBufSize(8*1024*1024),
+		// Disable client-side reconnect buffering: outbox events retry durably from MySQL,
+		// and one-time OTP onboarding requests must never be buffered for replay after reconnect.
+		nats.ReconnectBufSize(-1),
 		nats.Timeout(5*time.Second),
+		nats.IgnoreAuthErrorAbort(),
+		nats.ErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
+			if sub != nil {
+				log.Printf("[zatca-publisher] nats async error on %s: %v", sub.Subject, err)
+				return
+			}
+			log.Printf("[zatca-publisher] nats async error: %v", err)
+		}),
+		nats.ConnectHandler(func(nc *nats.Conn) {
+			log.Printf("[zatca-publisher] NATS connected to %s", nc.ConnectedUrlRedacted())
+		}),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			if err != nil {
 				log.Printf("[zatca-publisher] nats disconnected: %v", err)
 			}
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
-			log.Printf("[zatca-publisher] NATS reconnected to %s", nc.ConnectedUrl())
+			log.Printf("[zatca-publisher] NATS reconnected to %s", nc.ConnectedUrlRedacted())
 		}),
 		nats.ClosedHandler(func(_ *nats.Conn) {
 			log.Printf("[zatca-publisher] NATS connection closed")
 		}),
 	)
+	options = append(options, extraOpts...)
 	nc, err := nats.Connect(natsURL, options...)
 	if err != nil {
 		return nil, fmt.Errorf("nats connect: %w", err)
@@ -128,7 +150,56 @@ func natsAuthOptions(user, password string) ([]nats.Option, error) {
 }
 
 func (p *ZatcaPublisher) Close() {
-	p.once.Do(func() { p.nc.Close() })
+	if p == nil {
+		return
+	}
+	p.once.Do(func() {
+		if p.nc != nil {
+			p.nc.Close()
+		}
+	})
+}
+
+func (p *ZatcaPublisher) ensureConnected() error {
+	if p == nil || p.nc == nil {
+		return nats.ErrInvalidConnection
+	}
+	switch p.nc.Status() {
+	case nats.CONNECTED:
+		return nil
+	case nats.CLOSED:
+		return wrapNATSAuthContext(nats.ErrConnectionClosed, p.nc.LastError())
+	case nats.RECONNECTING, nats.CONNECTING:
+		return wrapNATSAuthContext(nats.ErrConnectionReconnecting, p.nc.LastError())
+	case nats.DRAINING_SUBS, nats.DRAINING_PUBS:
+		return nats.ErrConnectionDraining
+	default:
+		return wrapNATSAuthContext(nats.ErrDisconnected, p.nc.LastError())
+	}
+}
+
+func wrapNATSAuthContext(stateErr, lastErr error) error {
+	if isNATSAuthError(lastErr) {
+		return fmt.Errorf("%w: %w", stateErr, lastErr)
+	}
+	return stateErr
+}
+
+func isNATSAuthError(err error) bool {
+	return errors.Is(err, nats.ErrAuthorization) ||
+		errors.Is(err, nats.ErrAuthExpired) ||
+		errors.Is(err, nats.ErrAuthRevoked) ||
+		errors.Is(err, nats.ErrPermissionViolation)
+}
+
+func isNATSUnavailableError(err error) bool {
+	return errors.Is(err, nats.ErrDisconnected) ||
+		errors.Is(err, nats.ErrConnectionReconnecting) ||
+		errors.Is(err, nats.ErrConnectionClosed) ||
+		errors.Is(err, nats.ErrConnectionDraining) ||
+		errors.Is(err, nats.ErrNoServers) ||
+		errors.Is(err, nats.ErrReconnectBufExceeded) ||
+		errors.Is(err, nats.ErrInvalidConnection)
 }
 
 // BillEvent returns the outbox event that asks ZATCA to submit a final sale. The sale writes the event in its
@@ -171,9 +242,15 @@ func (p *ZatcaPublisher) BillEvent(billID uint64, branchID uint32, ident billIde
 }
 
 // OnboardBranch asks the daemon to onboard a branch with the OTP from the Fatoora portal. The daemon checks the request and
-// answers at once, and the onboarding itself runs after the answer. A refusal is an *OnboardRejectedError. A daemon that does
-// not answer is nats.ErrNoResponders or nats.ErrTimeout.
+// answers at once, and the onboarding itself runs after the answer. A refusal is an *OnboardRejectedError. A daemon or NATS
+// server that is unavailable returns a NATS availability/timeout error immediately without buffering the OTP.
 func (p *ZatcaPublisher) OnboardBranch(branchID int64, otp string) error {
+	if err := p.ensureConnected(); err != nil {
+		if p != nil && p.dbName != "" {
+			return fmt.Errorf("onboarding request %s: %w", onboardSubject(p.dbName, branchID), err)
+		}
+		return fmt.Errorf("onboarding request: %w", err)
+	}
 	data, err := json.Marshal(OnboardRequest{DBName: p.dbName, TenantKey: p.tenantKey, BranchID: branchID, OTP: otp})
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
@@ -211,6 +288,12 @@ func parseOnboardReply(data []byte) error {
 // Publish sends one outbox event. msgID is the event ID, so JetStream drops a repeat of the same event inside
 // its duplicate window. Consumers also deduplicate by it.
 func (p *ZatcaPublisher) Publish(subject string, data []byte, msgID string) error {
+	if err := p.ensureConnected(); err != nil {
+		return fmt.Errorf("publish to %s: %w", subject, err)
+	}
+	if p.js == nil {
+		return fmt.Errorf("publish to %s: %w", subject, nats.ErrInvalidConnection)
+	}
 	if _, err := p.js.Publish(subject, data, nats.MsgId(msgID)); err != nil {
 		return fmt.Errorf("publish to %s: %w", subject, err)
 	}

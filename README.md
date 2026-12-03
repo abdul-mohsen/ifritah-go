@@ -28,6 +28,18 @@ NATS_URL=nats://127.0.0.1:4222 NATS_USER=zatca_daemon NATS_PASSWORD=... \
 
 By default, the NATS probe sends a non-destructive `branch_id=0` / empty-OTP request to `control.zatca.onboard.<DBNAME>.0` (rejected synchronously by `zatca-daemon` before touching MySQL or Fatoora) and the optional HTTP probe sends a non-6-digit `"probe"` OTP expecting HTTP `400`. Pass `--test-otp <6-digits>` only when you intentionally want to submit a real onboarding request.
 
+## Observability (#135)
+
+- **Structured JSON logging**: `pkg/observability` configures `log/slog` JSON logs to `stdout` (100%, zero dropped logs) with `service`, `tenant_id`, `db_name`, `request_id`, `trace_id`, `span_id`, `user_id`, `user_role`, `branch_id`, `method`, `route`, `status`, `duration_ms`, and `error_code`.
+- **OpenTelemetry & SQL telemetry**: Standard `OTEL_*` environment variables configure OTLP HTTP protobuf trace export; when unset, a graceful no-op `TracerProvider` is used while W3C `traceparent`/`tracestate`/`baggage` propagation remains active across HTTP (`otelgin`), MySQL (`otelsql` with SQLCommenter + pool limits `DB_MAX_OPEN_CONNS=25`, `DB_MAX_IDLE_CONNS=10`, `DB_CONN_MAX_LIFETIME=5m`, `DB_CONN_MAX_IDLE_TIME=2m`), transactional `outbox`, and NATS (`NATSHeaderCarrier`, strictly case-preserving lowercase `traceparent`, `tracestate`, `baggage`, `x-request-id`, `x-enduser-id`, `x-tenant-id`).
+- **Protected `/metrics`**: `GET /metrics` serves Prometheus runtime, HTTP, MySQL `sql.DBStats`, and outbox metrics behind constant-time `Authorization: Bearer <METRICS_TOKEN>` verification. When `METRICS_TOKEN` is unset, `/metrics` fails closed with HTTP `503`.
+
+## Transactional ERP Audit Trail (#136)
+
+- Goose migration `00014_audit_logs.sql` creates the append-only per-tenant `audit_logs` table.
+- `pkg/audit` writes sanitized audit records inside the mutating DB transaction (`*sql.Tx`) across sales bills, purchase bills, cash vouchers, stock adjustments, branch ZATCA configuration/onboarding, and user/role changes. Secrets (passwords, OTPs, tokens, private keys, CSID credentials, `Authorization` headers) are recursively stripped before JSON serialization.
+- `GET /api/v2/audit-logs` exposes read-only, admin-only history with `entity_type`, `entity_id`, `actor_user_id`, `action`, `branch_id`, `from`, `to`, `trace_id`, `limit` (default 50, max 200), and `before_id` cursor pagination.
+
 ## Backend PR order
 
 The credit-source endpoint branch (#108) is stacked on the atomic-sale branch (#105). Integrate #105 before #108 so the stacked branch keeps the intended base.

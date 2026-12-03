@@ -2,14 +2,20 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"ifritah/web-service-gin/pkg/buildinfo"
+	dbconn "ifritah/web-service-gin/pkg/db"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/handlers"
+	"ifritah/web-service-gin/pkg/observability"
 	"ifritah/web-service-gin/pkg/outbox"
 
-	"log"
+	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gin-contrib/cache"
@@ -20,22 +26,43 @@ import (
 )
 
 func main() {
-
-	log.SetFlags(log.LstdFlags | log.Lshortfile)
 	// .env is optional — production reads env from the container/runtime.
 	if err := godotenv.Load(); err != nil {
-		log.Printf("no .env file loaded (this is fine in production): %v", err)
+		// Log after observability.Init configures structured JSON slog.
+		_ = err
 	}
-	DB := db.Connect()
+
+	shutdownTelemetry, err := observability.Init(context.Background())
+	if err != nil {
+		slog.Error("failed to initialize observability", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTelemetry(shutCtx); err != nil {
+			slog.Warn("telemetry shutdown error", slog.String("error", err.Error()))
+		}
+	}()
+
+	DB := dbconn.Connect()
+	defer DB.Close()
+	if err := observability.RegisterOutboxQueueCollector(DB); err != nil {
+		slog.Warn("outbox queue collector registration failed", slog.String("error", err.Error()))
+	}
 	queries := db.New(DB)
 
 	tenantKey, err := handlers.LoadTenantKey(context.Background(), queries)
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("failed to load tenant key", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
+	observability.SetTenantID(tenantKey)
+
 	pub, err := handlers.NewZATCAPublisher(tenantKey)
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("failed to initialize ZATCA publisher", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
 	defer pub.Close()
 
@@ -45,22 +72,28 @@ func main() {
 	host, _ := os.Hostname()
 	drainer, drainInterval, err := outbox.DrainerFromEnv(DB, pub, fmt.Sprintf("%s-%d", host, os.Getpid()))
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("failed to initialize outbox drainer", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
 	drainCtx, stopDrainer := context.WithCancel(context.Background())
 	defer stopDrainer()
 	go drainer.Run(drainCtx, drainInterval)
 
-	router := gin.Default()
+	router := gin.New()
 	store := persistence.NewInMemoryStore(time.Second)
-	// Recovery middleware recovers from any panics and writes a 500 if there was one.
-	router.Use(gin.Recovery())
+	router.Use(
+		observability.RequestIDMiddleware(),
+		observability.TracingMiddleware(observability.ServiceName()),
+		observability.StructuredLoggerMiddleware(),
+		observability.RecoveryMiddleware(),
+	)
 
 	// Liveness probe used by Docker HEALTHCHECK and ops tooling.
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "ok"})
 	})
 	router.GET("/version", gin.WrapF(buildinfo.Handler()))
+	router.GET("/metrics", observability.MetricsHandlerFromEnv())
 
 	authorized := router.Group(os.Getenv("BASEURL"))
 	authorized.Use(handlers.JWTVerifyMiddleware)
@@ -223,6 +256,9 @@ func main() {
 		authorized.GET("zatca/outbox/dead-lettered", admin, h.ListZatcaDeadLetterOutbox)
 		authorized.GET("zatca/outbox/:event_id/recovery-audit", admin, h.ListZatcaOutboxRecoveryAudit)
 		authorized.POST("zatca/outbox/:event_id/replay", admin, h.ReplayZatcaOutbox)
+
+		// ── Business Audit Trail (read-only, admin only) ───────────────
+		authorized.GET("audit-logs", admin, h.ListAuditLogs)
 	}
 
 	nonAuthGroup := router.Group(os.Getenv("BASEURL"))
@@ -236,9 +272,45 @@ func main() {
 
 	port := os.Getenv("SERVER_PORT")
 	if port == "" {
-		log.Fatal("SERVER_PORT env var is required")
+		slog.Error("SERVER_PORT env var is required")
+		os.Exit(1)
 	}
 	// Bind on all interfaces so the container's mapped port works.
-	router.Run(":" + port)
-	DB.Close()
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           router,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("server listening",
+			slog.String("service", observability.ServiceName()),
+			slog.String("tenant_id", tenantKey),
+			slog.String("port", port),
+		)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			slog.Error("server failed", slog.String("error", err.Error()))
+			os.Exit(1)
+		}
+	case <-sigCtx.Done():
+		slog.Info("shutting down server")
+		stopDrainer()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			slog.Warn("server shutdown error", slog.String("error", err.Error()))
+		}
+	}
 }

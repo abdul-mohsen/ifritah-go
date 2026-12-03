@@ -3,6 +3,7 @@ package handlers
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,8 +21,14 @@ import (
 	"testing"
 	"time"
 
+	"ifritah/web-service-gin/pkg/observability"
+	"ifritah/web-service-gin/pkg/outbox"
+
 	"github.com/gin-gonic/gin"
 	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // The envelope a bill sends is the contract the daemon reads. It has these fields, and no tenant_id.
@@ -477,6 +484,142 @@ func TestNewZATCAPublisherRecoversAfterTransientAuthError(t *testing.T) {
 	}
 }
 
+func TestOnboardBranchContextPropagatesLowercaseNATSHeadersWithoutOTPInSpans(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	shutdown, err := observability.InitWithOptions(context.Background(), observability.Options{
+		LogWriter:    &bytes.Buffer{},
+		ServiceName:  "ifritah-backend-test",
+		TenantID:     "acme",
+		SpanExporter: exporter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+
+	srv := startFakeNATSServer(t, "127.0.0.1:0", `{"accepted":true}`)
+	defer srv.Close()
+
+	p, err := newZATCAPublisher("nats://"+srv.addr, "acme_db", "acme", "", "", nats.ReconnectWait(25*time.Millisecond), nats.ReconnectJitter(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	waitForCondition(t, 3*time.Second, func() bool { return p.nc.IsConnected() }, "NATS client did not connect")
+
+	const wantTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	tid, _ := trace.TraceIDFromHex(wantTraceID)
+	sid, _ := trace.SpanIDFromHex("00f067aa0ba902b7")
+	ts, _ := trace.ParseTraceState("vendor=abc")
+	ctx := trace.ContextWithRemoteSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    tid,
+		SpanID:     sid,
+		TraceFlags: trace.FlagsSampled,
+		TraceState: ts,
+		Remote:     true,
+	}))
+	m, _ := baggage.NewMember("tenant", "acme")
+	bag, _ := baggage.New(m)
+	ctx = baggage.ContextWithBaggage(ctx, bag)
+	ctx = observability.WithRequestID(ctx, "req-onboard-42")
+	ctx = observability.WithUserID(ctx, 17)
+
+	if err := p.OnboardBranchContext(ctx, 7, "654321"); err != nil {
+		t.Fatalf("OnboardBranchContext: %v", err)
+	}
+
+	pubs := srv.published()
+	if len(pubs) != 1 {
+		t.Fatalf("published = %d; want 1", len(pubs))
+	}
+	rawHdr := pubs[0].rawHeaders
+	for _, want := range []string{
+		"\r\ntraceparent: 00-" + wantTraceID + "-",
+		"\r\ntracestate: vendor=abc\r\n",
+		"\r\nbaggage: tenant=acme\r\n",
+		"\r\nx-request-id: req-onboard-42\r\n",
+		"\r\nx-enduser-id: 17\r\n",
+		"\r\nx-tenant-id: acme\r\n",
+	} {
+		if !strings.Contains(rawHdr, want) {
+			t.Errorf("NATS HPUB headers missing %q:\n%s", want, rawHdr)
+		}
+	}
+	for _, forbidden := range []string{"Traceparent:", "Tracestate:", "Baggage:", "X-Request-Id:", "X-Enduser-Id:", "X-Tenant-Id:"} {
+		if strings.Contains(rawHdr, forbidden) {
+			t.Errorf("NATS HPUB header key was canonicalized (%s):\n%s", forbidden, rawHdr)
+		}
+	}
+
+	// Verify OTP never appears in any exported OTel span attribute.
+	for _, sp := range exporter.GetSpans() {
+		for _, kv := range sp.Attributes {
+			if strings.Contains(strings.ToLower(string(kv.Key)), "otp") || strings.Contains(kv.Value.Emit(), "654321") {
+				t.Fatalf("OTP leaked onto span attribute %s=%s", kv.Key, kv.Value.Emit())
+			}
+		}
+	}
+}
+
+func TestPublishMsgPropagatesOutboxTraceAndCorrelationHeaders(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	shutdown, err := observability.InitWithOptions(context.Background(), observability.Options{
+		LogWriter:    &bytes.Buffer{},
+		ServiceName:  "ifritah-backend-test",
+		TenantID:     "acme",
+		SpanExporter: exporter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+
+	srv := startFakeNATSServer(t, "127.0.0.1:0", "")
+	defer srv.Close()
+
+	p, err := newZATCAPublisher("nats://"+srv.addr, "acme_db", "acme", "", "", nats.ReconnectWait(25*time.Millisecond), nats.ReconnectJitter(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	waitForCondition(t, 3*time.Second, func() bool { return p.nc.IsConnected() }, "NATS client did not connect")
+
+	const (
+		origTraceID = "11223344556677889900aabbccddeeff"
+		origTP      = "00-" + origTraceID + "-00f067aa0ba902b7-01"
+		eventID     = "9b1d2c3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e"
+	)
+	actor := int64(23)
+	err = p.PublishMsg(context.Background(), "zatca.bill.acme_db.7", []byte(`{"id":42}`), eventID, outbox.PublishMeta{
+		Traceparent: origTP,
+		RequestID:   "req-sale-outbox-9",
+		ActorUserID: &actor,
+	})
+	if err != nil {
+		t.Fatalf("PublishMsg: %v", err)
+	}
+
+	pubs := srv.published()
+	if len(pubs) != 1 {
+		t.Fatalf("published = %d; want 1", len(pubs))
+	}
+	rawHdr := pubs[0].rawHeaders
+	for _, want := range []string{
+		"\r\ntraceparent: 00-" + origTraceID + "-",
+		"\r\nx-request-id: req-sale-outbox-9\r\n",
+		"\r\nx-enduser-id: 23\r\n",
+		"\r\nx-tenant-id: acme\r\n",
+		"Nats-Msg-Id: " + eventID + "\r\n",
+	} {
+		if !strings.Contains(rawHdr, want) {
+			t.Errorf("JetStream HPUB headers missing %q:\n%s", want, rawHdr)
+		}
+	}
+	if strings.Contains(rawHdr, "Traceparent:") {
+		t.Errorf("JetStream HPUB header canonicalized Traceparent:\n%s", rawHdr)
+	}
+}
+
 func reserveUnusedLoopbackAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -501,8 +644,9 @@ func waitForCondition(t *testing.T, timeout time.Duration, check func() bool, ms
 }
 
 type fakeNATSPub struct {
-	subject string
-	payload []byte
+	subject    string
+	rawHeaders string
+	payload    []byte
 }
 
 type fakeNATSServer struct {
@@ -637,23 +781,50 @@ func (s *fakeNATSServer) serveConn(conn net.Conn) {
 				}
 			}
 		case strings.HasPrefix(line, "HPUB "):
+			// HPUB <subject> [reply-to] <#header-bytes> <#total-bytes>
 			fields := strings.Fields(line)
 			if len(fields) < 4 {
 				return
 			}
 			subj := fields[1]
-			n, err := strconv.Atoi(fields[len(fields)-1])
+			var reply string
+			hdrLenIdx := 2
+			totalLenIdx := 3
+			if len(fields) == 5 {
+				reply = fields[2]
+				hdrLenIdx = 3
+				totalLenIdx = 4
+			}
+			hdrLen, err := strconv.Atoi(fields[hdrLenIdx])
 			if err != nil {
 				return
 			}
-			buf := make([]byte, n+2)
+			totalLen, err := strconv.Atoi(fields[totalLenIdx])
+			if err != nil || hdrLen > totalLen {
+				return
+			}
+			buf := make([]byte, totalLen+2)
 			if _, err := io.ReadFull(r, buf); err != nil {
 				return
 			}
-			payload := append([]byte(nil), buf[:n]...)
+			rawHeaders := string(buf[:hdrLen])
+			payload := append([]byte(nil), buf[hdrLen:totalLen]...)
 			s.mu.Lock()
-			s.pubs = append(s.pubs, fakeNATSPub{subject: subj, payload: payload})
+			s.pubs = append(s.pubs, fakeNATSPub{subject: subj, rawHeaders: rawHeaders, payload: payload})
 			s.mu.Unlock()
+			if reply != "" && s.onboardReply != "" && inboxSID != "" && strings.HasPrefix(subj, "control.zatca.onboard.") {
+				msg := fmt.Sprintf("MSG %s %s %d\r\n%s\r\n", reply, inboxSID, len(s.onboardReply), s.onboardReply)
+				if _, err := io.WriteString(conn, msg); err != nil {
+					return
+				}
+			}
+			if reply != "" && inboxSID != "" && strings.HasPrefix(subj, "zatca.") {
+				ack := `{"stream":"ZATCA","seq":1}`
+				msg := fmt.Sprintf("MSG %s %s %d\r\n%s\r\n", reply, inboxSID, len(ack), ack)
+				if _, err := io.WriteString(conn, msg); err != nil {
+					return
+				}
+			}
 		}
 	}
 }

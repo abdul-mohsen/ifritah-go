@@ -69,5 +69,8 @@ insert into purchase_bill_product  (product_id, name, price, cost_price, shelf_n
 -- name: AddAttachmentsPurchaseBill :exec
 insert into purchase_bill_attachments  (purchase_bill_id, file_key) values (?, ?);
 
+-- name: GetPurchaseBillStateForUpdate :one
+SELECT state FROM purchase_bill WHERE id = ? FOR UPDATE;
+
 -- name: SoftDeletePurchaseBill :execresult
 UPDATE purchase_bill SET state = -1 WHERE id = ?;

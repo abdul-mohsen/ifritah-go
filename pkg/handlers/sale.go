@@ -173,7 +173,7 @@ func (h *handler) queueSaleEvent(c *gin.Context, tx *sql.Tx, sale finalSale, bra
 	if err != nil {
 		return err
 	}
-	return outbox.Append(c.Request.Context(), tx, event)
+	return outbox.Append(handlerAuditContext(c), tx, event)
 }
 
 // completeSale writes the lines, totals, stock movements and ZATCA event of a sale, inside the sale's

@@ -72,6 +72,26 @@ func TestCreateCashVoucherStartsUnapproved(t *testing.T) {
 		).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
+	mock.ExpectExec("INSERT INTO audit_logs").
+		WithArgs(
+			sqlmock.AnyArg(), // actor_user_id
+			sqlmock.AnyArg(), // actor_username
+			sqlmock.AnyArg(), // actor_role
+			sqlmock.AnyArg(), // branch_id
+			sqlmock.AnyArg(), // store_id
+			sqlmock.AnyArg(), // pos_id
+			"cash_voucher",   // entity_type
+			"1",              // entity_id
+			"create",         // action
+			sqlmock.AnyArg(), // old_values
+			sqlmock.AnyArg(), // new_values
+			sqlmock.AnyArg(), // changed_fields
+			sqlmock.AnyArg(), // reason
+			sqlmock.AnyArg(), // request_id
+			sqlmock.AnyArg(), // trace_id
+		).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+
 	mock.ExpectCommit()
 
 	gin.SetMode(gin.TestMode)
@@ -99,5 +119,50 @@ func TestCreateCashVoucherStartsUnapproved(t *testing.T) {
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet SQL expectations (this fails today because CreateCashVoucher binds the creator's id as approved_by instead of NULL): %v", err)
+	}
+}
+
+// TestUpdateCashVoucherIdempotentNoOpReturns200WithoutAudit verifies that an identical PUT
+// on a locked draft voucher (which reports RowsAffected == 0 under MySQL's ClientFoundRows=false)
+// returns 200 OK without writing a phantom audit_logs row.
+func TestUpdateCashVoucherIdempotentNoOpReturns200WithoutAudit(t *testing.T) {
+	h, mock, cleanup := newPurchaseBillTestHandler(t)
+	defer cleanup()
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT state, voucher_type, amount, payment_method`).
+		WithArgs(12, int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"state", "voucher_type", "amount", "payment_method",
+			"recipient_type", "recipient_name", "store_id", "branch_id",
+		}).AddRow(0, "disbursement", "100.00", "cash", "supplier", "Same Supplier", int32(54), int64(1)))
+	mock.ExpectExec(`UPDATE cash_voucher SET`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = gin.Params{{Key: "id", Value: "12"}}
+	body := `{
+		"voucher_type": "disbursement",
+		"effective_date": "2026-07-18T00:00:00Z",
+		"amount": "100.00",
+		"recipient_type": "supplier",
+		"recipient_name": "Same Supplier",
+		"store_id": 54,
+		"branch_id": 1
+	}`
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/v2/cash_voucher/12", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("decoded_jwt", &model.Claims{Id: 7, Username: "admin"})
+
+	h.UpdateCashVoucher(c)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", w.Code, http.StatusOK, w.Body.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations (phantom audit write or missing commit): %v", err)
 	}
 }

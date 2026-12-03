@@ -1,8 +1,11 @@
 package handlers
 
 import (
+	"database/sql"
 	"errors"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
+	"ifritah/web-service-gin/pkg/observability"
 	"ifritah/web-service-gin/pkg/pagination"
 	"log"
 	"net/http"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -400,10 +404,23 @@ func (h *handler) UpdateBranchZatcaConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": "invalid request"})
 		return
 	}
+	if req.BranchID != 0 && req.BranchID != branchID {
+		c.JSON(http.StatusBadRequest, gin.H{"detail": "branch_id in body does not match URL parameter"})
+		return
+	}
+	req.BranchID = branchID
+
+	ctx := observability.WithBranchID(handlerAuditContext(c), uint64(branchID))
+	c.Set("branch_id", uint64(branchID))
+	c.Request = c.Request.WithContext(ctx)
+	observability.EnrichSpan(ctx,
+		attribute.String("erp.doc_type", "branch_zatca_config"),
+		attribute.String("erp.doc_id", strconv.FormatUint(uint64(branchID), 10)),
+	)
 
 	// Verify branch exists
 	var exists int
-	h.DB.QueryRow("SELECT COUNT(*) FROM branches WHERE id = ?", branchID).Scan(&exists)
+	h.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM branches WHERE id = ?", branchID).Scan(&exists)
 	if exists == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"detail": "branch not found"})
 		return
@@ -417,11 +434,72 @@ func (h *handler) UpdateBranchZatcaConfig(c *gin.Context) {
 		req.BusinessCategory = "Supply activities"
 	}
 
+	var oldValues map[string]any
+	if prev, prevErr := h.queries.GetZatcaBranchConfig(ctx, branchID); prevErr == nil {
+		oldValues = map[string]any{
+			"csr_org_identifier": prev.Orgid,
+			"csr_org_unit":       prev.Orgunit,
+			"csr_org_name":       prev.Orgname,
+			"csr_country":        prev.Csrcountry,
+			"csr_location":       prev.Csrloc,
+			"business_category":  prev.Bizcat,
+			"seller_vat":         prev.Vat,
+			"seller_crn":         prev.Crn,
+			"street":             prev.Street,
+			"building":           prev.Building,
+			"district":           prev.District,
+			"postal_code":        prev.Postal,
+			"zatca_status":       prev.ZatcaStatus,
+		}
+	} else if !errors.Is(prevErr, sql.ErrNoRows) {
+		log.Printf("UpdateBranchZatcaConfig read previous config: %v", prevErr)
+	}
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR UpdateBranchZatcaConfig begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to save ZATCA config"})
+		return
+	}
+	defer tx.Rollback()
+
 	// Upsert: INSERT or UPDATE user-editable fields only
 	// Credential fields (zatca_csr, zatca_private_key, etc.) are NOT touched here.
-	err = h.queries.UpdateZatcaBranchConfig(c.Request.Context(), req)
-	if err != nil {
+	if err := h.queries.WithTx(tx).UpdateZatcaBranchConfig(ctx, req); err != nil {
 		log.Printf("ERROR UpdateBranchZatcaConfig: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to save ZATCA config"})
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		BranchID:   uint64FromUint32Ptr(branchID),
+		EntityType: "branch_zatca_config",
+		EntityID:   strconv.FormatUint(uint64(branchID), 10),
+		Action:     "update",
+		OldValues:  oldValues,
+		NewValues: map[string]any{
+			"csr_org_identifier": req.CsrOrgIdentifier,
+			"csr_org_unit":       req.CsrOrgUnit,
+			"csr_org_name":       req.CsrOrgName,
+			"csr_country":        req.CsrCountry,
+			"csr_location":       req.CsrLocation,
+			"business_category":  req.BusinessCategory,
+			"seller_vat":         req.SellerVat,
+			"seller_crn":         req.SellerCrn,
+			"street":             req.Street,
+			"building":           req.Building,
+			"district":           req.District,
+			"postal_code":        req.PostalCode,
+			"zatca_status":       req.ZatcaStatus,
+		},
+	}); err != nil {
+		log.Printf("ERROR UpdateBranchZatcaConfig audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to save ZATCA config"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR UpdateBranchZatcaConfig commit: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to save ZATCA config"})
 		return
 	}
@@ -454,9 +532,33 @@ func (h *handler) OnboardBranchZatca(c *gin.Context) {
 		}
 	}
 
-	if err := h.pub.OnboardBranch(int64(branchID), otp); err != nil {
+	ctx := observability.WithBranchID(handlerAuditContext(c), uint64(branchID))
+	c.Set("branch_id", uint64(branchID))
+	c.Request = c.Request.WithContext(ctx)
+	observability.EnrichSpan(ctx,
+		attribute.String("erp.doc_type", "branch_zatca_config"),
+		attribute.String("erp.doc_id", strconv.FormatUint(uint64(branchID), 10)),
+	)
+
+	if err := h.pub.OnboardBranchContext(ctx, int64(branchID), otp); err != nil {
 		writeOnboardError(c, err)
 		return
+	}
+
+	// Never record the OTP anywhere in audit_logs — record only the accepted onboarding request metadata.
+	if h.DB != nil {
+		if err := audit.Record(ctx, h.DB, audit.Entry{
+			BranchID:   uint64FromUint32Ptr(branchID),
+			EntityType: "branch_zatca_config",
+			EntityID:   strconv.FormatUint(uint64(branchID), 10),
+			Action:     "onboard_request",
+			NewValues: map[string]any{
+				"branch_id": branchID,
+				"status":    "accepted",
+			},
+		}); err != nil {
+			log.Printf("OnboardBranchZatca audit failed after daemon accepted onboarding: %v", err)
+		}
 	}
 }
 

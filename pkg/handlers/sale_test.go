@@ -195,7 +195,29 @@ func expectSaleProduct(mock sqlmock.Sqlmock, productID uint64, storeID int32, de
 // expectSaleEvent is the outbox row of the sale's ZATCA event, written in the sale's transaction.
 func expectSaleEvent(mock sqlmock.Sqlmock) {
 	mock.ExpectExec("INSERT INTO outbox").
-		WithArgs(sqlmock.AnyArg(), "acme:7:bill:42", "zatca.bill.acme_db.7", sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WithArgs(sqlmock.AnyArg(), "acme:7:bill:42", "zatca.bill.acme_db.7", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+}
+
+func expectSaleAuditLog(mock sqlmock.Sqlmock, entityID, action string) {
+	mock.ExpectExec("INSERT INTO audit_logs").
+		WithArgs(
+			sqlmock.AnyArg(), // actor_user_id
+			sqlmock.AnyArg(), // actor_username
+			sqlmock.AnyArg(), // actor_role
+			sqlmock.AnyArg(), // branch_id
+			sqlmock.AnyArg(), // store_id
+			sqlmock.AnyArg(), // pos_id
+			"bill",           // entity_type
+			entityID,         // entity_id
+			action,           // action
+			sqlmock.AnyArg(), // old_values
+			sqlmock.AnyArg(), // new_values
+			sqlmock.AnyArg(), // changed_fields
+			sqlmock.AnyArg(), // reason
+			sqlmock.AnyArg(), // request_id
+			sqlmock.AnyArg(), // trace_id
+		).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 }
 
@@ -209,6 +231,7 @@ func TestAddBillWritesTheSaleAndItsZatcaEventInOneTransaction(t *testing.T) {
 	expectBillWrite(mock)
 	expectSaleLines(mock)
 	expectSaleEvent(mock)
+	expectSaleAuditLog(mock, "42", "finalize")
 	mock.ExpectCommit()
 
 	w := runSaleRequest(t, h.AddBill, "/bill", saleFinalBody, nil)
@@ -227,6 +250,7 @@ func TestAddBillSavesADraftWithoutANumberOrAnEvent(t *testing.T) {
 	expectBillRow(mock, 43)
 	expectBillWrite(mock)
 	expectSaleLines(mock)
+	expectSaleAuditLog(mock, "43", "create_draft")
 	mock.ExpectCommit()
 
 	w := runSaleRequest(t, h.AddBill, "/bill", saleDraftBody, nil)
@@ -250,6 +274,7 @@ func TestAddBillProceedsWhenTheStoreIsInTheSaleBranch(t *testing.T) {
 	expectBillWrite(mock)
 	expectSaleLines(mock)
 	expectSaleEvent(mock)
+	expectSaleAuditLog(mock, "42", "finalize")
 	mock.ExpectCommit()
 
 	w := runSaleRequest(t, h.AddBill, "/bill", saleFinalBody, nil)
@@ -542,6 +567,7 @@ func TestSubmitDraftBillFinalizesTheBillWithItsZatcaEvent(t *testing.T) {
 	expectSaleLines(mock)
 	expectSaleEvent(mock)
 	mock.ExpectExec("DELETE FROM bill_payment").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectSaleAuditLog(mock, "42", "finalize")
 	mock.ExpectCommit()
 
 	w := runSaleRequest(t, h.SubmitDraftBill, "/bill/42", saleFinalBody, gin.Params{{Key: "id", Value: "42"}})
@@ -631,6 +657,7 @@ func TestAddBillRecordsThePaymentInTheSaleTransaction(t *testing.T) {
 	expectSaleLines(mock)
 	expectSaleEvent(mock)
 	expectPaymentWrite(mock, "30.00")
+	expectSaleAuditLog(mock, "42", "finalize")
 	mock.ExpectCommit()
 
 	w := runSaleRequest(t, h.AddBill, "/bill", withPaidAmount(saleFinalBody, "10.00"), nil)
@@ -695,6 +722,7 @@ func TestSubmitDraftBillReplacesTheEarlierPayment(t *testing.T) {
 	expectSaleEvent(mock)
 	mock.ExpectExec("DELETE FROM bill_payment").WillReturnResult(sqlmock.NewResult(0, 1))
 	expectPaymentWrite(mock, "30.00")
+	expectSaleAuditLog(mock, "42", "finalize")
 	mock.ExpectCommit()
 
 	w := runSaleRequest(t, h.SubmitDraftBill, "/bill/42", withPaidAmount(saleFinalBody, "10.00"), gin.Params{{Key: "id", Value: "42"}})

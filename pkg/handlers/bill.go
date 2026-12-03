@@ -18,8 +18,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
+	"ifritah/web-service-gin/pkg/observability"
 	"ifritah/web-service-gin/pkg/pagination"
 	"log"
 	"math/big"
@@ -34,6 +36,7 @@ import (
 	"github.com/abdul-mohsen/go-arabic-pdf-lib/pkg/models"
 	"github.com/abdul-mohsen/go-arabic-pdf-lib/pkg/pdf"
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // checkBillStoreAccess returns true when the caller has access to the given
@@ -611,8 +614,14 @@ func (h *handler) DeleteBillDetail(c *gin.Context) {
 	}
 
 	userSession := GetSessionInfo(c)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	observability.EnrichSpan(ctx,
+		attribute.String("erp.doc_type", "bill"),
+		attribute.String("erp.doc_id", strconv.FormatUint(billID, 10)),
+	)
 
-	tx, err := h.DB.Begin()
+	tx, err := h.DB.BeginTx(ctx, nil)
 	if err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return
@@ -622,7 +631,7 @@ func (h *handler) DeleteBillDetail(c *gin.Context) {
 
 	// Only a draft can be deleted. A final sale is an issued document, and a cancellation is a credit note (B6). The row lock
 	// taken here holds the sale until this transaction ends, and the check runs before any stock is put back.
-	state, err := qtx.GetBillStateForUpdate(c.Request.Context(), billID)
+	state, err := qtx.GetBillStateForUpdate(ctx, billID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
@@ -647,7 +656,7 @@ func (h *handler) DeleteBillDetail(c *gin.Context) {
 	}
 
 	// Soft-delete the bill
-	res, err := qtx.SoftDeleteBill(c.Request.Context(), billID)
+	res, err := qtx.SoftDeleteBill(ctx, billID)
 	if err != nil {
 		c.AbortWithError(http.StatusBadRequest, err)
 		return
@@ -661,6 +670,18 @@ func (h *handler) DeleteBillDetail(c *gin.Context) {
 
 	if affectedRows == 0 {
 		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "bill",
+		EntityID:   strconv.FormatUint(billID, 10),
+		Action:     "delete",
+		OldValues:  map[string]any{"state": state},
+		NewValues:  map[string]any{"state": -1},
+	}); err != nil {
+		log.Printf("DeleteBillDetail audit: %v", err)
+		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
 

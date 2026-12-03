@@ -281,7 +281,7 @@ ORDER BY month ASC;
 -- 7. RECEIPT TRACKING (mark/unmark bill as received)
 -- ═══════════════════════════════════════════════════════════════════════════
 
--- name: MarkPurchaseBillReceived :exec
+-- name: MarkPurchaseBillReceived :execresult
 -- Mark a purchase bill as received (goods confirmed delivered).
 UPDATE purchase_bill
 SET received_at = NOW(),
@@ -289,7 +289,7 @@ SET received_at = NOW(),
 WHERE id = sqlc.arg('id')
   AND merchant_id = sqlc.arg('merchant_id');
 
--- name: UnmarkPurchaseBillReceived :exec
+-- name: UnmarkPurchaseBillReceived :execresult
 -- Clear receipt status from a purchase bill.
 UPDATE purchase_bill
 SET received_at = NULL,

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
+	"ifritah/web-service-gin/pkg/observability"
 	"log"
 	"net/http"
 	"time"
@@ -173,6 +174,9 @@ func JWTVerifyMiddleware(c *gin.Context) {
 	c.Set("userId", claims.Id) // back-compat for handlers using GetInt64("userId")
 	c.Set("username", claims.Username)
 	c.Set("user_role", claims.Role)
+	c.Request = c.Request.WithContext(
+		observability.WithActor(c.Request.Context(), claims.Id, claims.Username, claims.Role),
+	)
 
 	c.Next()
 }

@@ -3,8 +3,17 @@
 -- only applies to the lease holder's row.
 
 -- name: InsertOutboxEvent :exec
-INSERT INTO outbox (event_id, document_key, subject, payload, next_attempt_at)
-VALUES (sqlc.arg('event_id'), sqlc.arg('document_key'), sqlc.arg('subject'), sqlc.arg('payload'), sqlc.arg('next_attempt_at'));
+INSERT INTO outbox (event_id, document_key, subject, payload, next_attempt_at, traceparent, request_id, actor_user_id)
+VALUES (
+  sqlc.arg('event_id'),
+  sqlc.arg('document_key'),
+  sqlc.arg('subject'),
+  sqlc.arg('payload'),
+  sqlc.arg('next_attempt_at'),
+  sqlc.narg('traceparent'),
+  sqlc.narg('request_id'),
+  sqlc.narg('actor_user_id')
+);
 
 -- name: ListDuePendingOutboxEvents :many
 SELECT * FROM outbox

@@ -30,6 +30,9 @@ func recoveryEventRows(eventID, status string, attempts uint32, lastError any, n
 		"created_at",
 		"published_at",
 		"updated_at",
+		"traceparent",
+		"request_id",
+		"actor_user_id",
 	}).AddRow(
 		uint64(42),
 		eventID,
@@ -45,6 +48,9 @@ func recoveryEventRows(eventID, status string, attempts uint32, lastError any, n
 		now.Add(-2*time.Hour),
 		nil,
 		now.Add(-time.Minute),
+		nil,
+		nil,
+		nil,
 	)
 }
 

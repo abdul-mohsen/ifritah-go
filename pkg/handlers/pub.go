@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,13 +13,21 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"ifritah/web-service-gin/pkg/identity"
+	"ifritah/web-service-gin/pkg/observability"
 	"ifritah/web-service-gin/pkg/outbox"
 )
 
 // The outbox drainer publishes through ZatcaPublisher.
-var _ outbox.Publisher = (*ZatcaPublisher)(nil)
+var (
+	_ outbox.Publisher    = (*ZatcaPublisher)(nil)
+	_ outbox.MsgPublisher = (*ZatcaPublisher)(nil)
+)
 
 // onboardTimeout bounds the wait for the daemon's answer to an onboarding request. The daemon answers at once, and the
 // onboarding itself runs after the answer.
@@ -241,10 +250,19 @@ func (p *ZatcaPublisher) BillEvent(billID uint64, branchID uint32, ident billIde
 	}, nil
 }
 
-// OnboardBranch asks the daemon to onboard a branch with the OTP from the Fatoora portal. The daemon checks the request and
-// answers at once, and the onboarding itself runs after the answer. A refusal is an *OnboardRejectedError. A daemon or NATS
-// server that is unavailable returns a NATS availability/timeout error immediately without buffering the OTP.
+// OnboardBranch asks the daemon to onboard a branch with the OTP from the Fatoora portal.
+// Prefer OnboardBranchContext so trace and actor correlation headers propagate over NATS.
 func (p *ZatcaPublisher) OnboardBranch(branchID int64, otp string) error {
+	return p.OnboardBranchContext(context.Background(), branchID, otp)
+}
+
+// OnboardBranchContext asks the daemon to onboard a branch with the OTP from the Fatoora portal
+// while propagating W3C traceparent/tracestate/baggage and Afrita x-request-id/x-enduser-id/x-tenant-id
+// via strictly case-preserving NATS headers. The OTP is NEVER attached to spans or logs.
+func (p *ZatcaPublisher) OnboardBranchContext(ctx context.Context, branchID int64, otp string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := p.ensureConnected(); err != nil {
 		if p != nil && p.dbName != "" {
 			return fmt.Errorf("onboarding request %s: %w", onboardSubject(p.dbName, branchID), err)
@@ -256,11 +274,39 @@ func (p *ZatcaPublisher) OnboardBranch(branchID int64, otp string) error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 	subject := onboardSubject(p.dbName, branchID)
-	reply, err := p.nc.Request(subject, data, onboardTimeout)
+
+	spanCtx, span := otel.Tracer(observability.ServiceName()).Start(ctx, "nats.request control.zatca.onboard",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", subject),
+			attribute.Int64("branch.id", branchID),
+			attribute.String("tenant.id", p.tenantKey),
+		),
+	)
+	defer span.End()
+
+	msg := &nats.Msg{
+		Subject: subject,
+		Data:    data,
+		Header:  nats.Header{},
+	}
+	observability.InjectNATSHeaders(spanCtx, msg.Header, p.tenantKey)
+
+	reqCtx, cancel := context.WithTimeout(spanCtx, onboardTimeout)
+	defer cancel()
+	reply, err := p.nc.RequestMsgWithContext(reqCtx, msg)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			err = fmt.Errorf("%w: %v", nats.ErrTimeout, err)
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "nats onboarding request failed")
 		return fmt.Errorf("onboarding request %s: %w", subject, err)
 	}
 	if err := parseOnboardReply(reply.Data); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "onboarding rejected")
 		return err
 	}
 	log.Printf("[zatca-publisher] onboarding of branch %d accepted", branchID)
@@ -288,13 +334,62 @@ func parseOnboardReply(data []byte) error {
 // Publish sends one outbox event. msgID is the event ID, so JetStream drops a repeat of the same event inside
 // its duplicate window. Consumers also deduplicate by it.
 func (p *ZatcaPublisher) Publish(subject string, data []byte, msgID string) error {
+	return p.PublishMsg(context.Background(), subject, data, msgID, outbox.PublishMeta{})
+}
+
+// PublishMsg sends one outbox event with case-preserving W3C trace and correlation headers
+// so async outbox replay preserves the originating sale trace in zatca-daemon.
+func (p *ZatcaPublisher) PublishMsg(ctx context.Context, subject string, data []byte, msgID string, meta outbox.PublishMeta) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := p.ensureConnected(); err != nil {
 		return fmt.Errorf("publish to %s: %w", subject, err)
 	}
 	if p.js == nil {
 		return fmt.Errorf("publish to %s: %w", subject, nats.ErrInvalidConnection)
 	}
-	if _, err := p.js.Publish(subject, data, nats.MsgId(msgID)); err != nil {
+
+	pubCtx := ctx
+	if meta.Traceparent != "" {
+		pubCtx = observability.ContextWithTraceparent(pubCtx, meta.Traceparent)
+	}
+	if meta.RequestID != "" {
+		pubCtx = observability.WithRequestID(pubCtx, meta.RequestID)
+	}
+	if meta.ActorUserID != nil && *meta.ActorUserID != 0 {
+		pubCtx = observability.WithUserID(pubCtx, *meta.ActorUserID)
+	}
+	if p.tenantKey != "" {
+		pubCtx = observability.WithTenantID(pubCtx, p.tenantKey)
+	}
+
+	spanCtx, span := otel.Tracer(observability.ServiceName()).Start(pubCtx, "nats.publish "+subject,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", subject),
+			attribute.String("messaging.message.id", msgID),
+			attribute.String("tenant.id", p.tenantKey),
+		),
+	)
+	defer span.End()
+
+	msg := &nats.Msg{
+		Subject: subject,
+		Data:    data,
+		Header:  nats.Header{},
+	}
+	observability.InjectNATSHeaders(spanCtx, msg.Header, p.tenantKey)
+	// If the outbox persisted a traceparent and no propagator injected one (e.g. OTEL_PROPAGATORS=none),
+	// still preserve the originating lowercase traceparent header verbatim.
+	if meta.Traceparent != "" && observability.NATSHeaderCarrier(msg.Header).Get("traceparent") == "" {
+		observability.NATSHeaderCarrier(msg.Header).Set("traceparent", meta.Traceparent)
+	}
+
+	if _, err := p.js.PublishMsg(msg, nats.MsgId(msgID)); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "nats jetstream publish failed")
 		return fmt.Errorf("publish to %s: %w", subject, err)
 	}
 	return nil

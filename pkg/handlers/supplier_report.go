@@ -42,6 +42,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"net/http"
 	"strconv"
@@ -376,13 +377,47 @@ func (h *handler) MarkBillReceived(c *gin.Context) {
 	session := GetSessionInfo(c)
 	merchantID := int32(session.id)
 	userID32 := int32(session.id)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
-	err = h.queries.MarkPurchaseBillReceived(c.Request.Context(), db.MarkPurchaseBillReceivedParams{
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to mark as received"})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := h.queries.WithTx(tx).MarkPurchaseBillReceived(ctx, db.MarkPurchaseBillReceivedParams{
 		ID:         uint64(billID),
 		MerchantID: merchantID,
 		ReceivedBy: &userID32, // received_by is INT FK to user.id (see migration)
 	})
 	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to mark as received"})
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to mark as received"})
+		return
+	}
+	if affected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"detail": "purchase bill not found"})
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "purchase_bill",
+		EntityID:   strconv.Itoa(billID),
+		Action:     "mark_received",
+		OldValues:  map[string]any{"received": false},
+		NewValues:  map[string]any{"received": true, "received_by": userID32},
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to mark as received"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to mark as received"})
 		return
 	}
@@ -400,12 +435,46 @@ func (h *handler) UnmarkBillReceived(c *gin.Context) {
 		return
 	}
 	merchantID := int32(getMerchantID(c))
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
-	err = h.queries.UnmarkPurchaseBillReceived(c.Request.Context(), db.UnmarkPurchaseBillReceivedParams{
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to clear receipt status"})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := h.queries.WithTx(tx).UnmarkPurchaseBillReceived(ctx, db.UnmarkPurchaseBillReceivedParams{
 		ID:         uint64(billID),
 		MerchantID: merchantID,
 	})
 	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to clear receipt status"})
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to clear receipt status"})
+		return
+	}
+	if affected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"detail": "purchase bill not found"})
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "purchase_bill",
+		EntityID:   strconv.Itoa(billID),
+		Action:     "unmark_received",
+		OldValues:  map[string]any{"received": true},
+		NewValues:  map[string]any{"received": false},
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to clear receipt status"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to clear receipt status"})
 		return
 	}

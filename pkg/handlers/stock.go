@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"time"
 
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
 
@@ -371,7 +372,9 @@ func (h *handler) StockAdjust(c *gin.Context) {
 	}
 
 	// Transaction: update product + insert movement
-	tx, err := h.DB.Begin()
+	auditCtx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(auditCtx)
+	tx, err := h.DB.BeginTx(auditCtx, nil)
 	if err != nil {
 		log.Printf("StockAdjust: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "transaction error"})
@@ -394,6 +397,20 @@ func (h *handler) StockAdjust(c *gin.Context) {
 		req.QuantityChange, model.MovementTypeAdjustment, refType,
 		nil, nil, &reason, &note, &uid, time.Now()); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to record movement"})
+		return
+	}
+
+	if err := audit.Record(auditCtx, tx, audit.Entry{
+		StoreID:    uint64FromInt32Ptr(req.StoreId),
+		EntityType: "stock",
+		EntityID:   strconv.FormatUint(req.ProductID, 10),
+		Action:     "adjust",
+		OldValues:  map[string]any{"quantity": currentQty.String()},
+		NewValues:  map[string]any{"quantity": newQty.String(), "delta": req.QuantityChange.String()},
+		Reason:     req.Reason,
+	}); err != nil {
+		log.Printf("StockAdjust audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to record audit log"})
 		return
 	}
 

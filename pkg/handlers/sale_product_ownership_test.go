@@ -55,6 +55,7 @@ func freshRequestID(t *testing.T) string {
 }
 
 var saleProductOwnershipTables = []string{
+	"audit_logs",
 	"stock_movements",
 	"credit_note_line",
 	"debit_note_line",

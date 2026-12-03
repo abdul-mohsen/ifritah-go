@@ -3,6 +3,7 @@ package handlers
 import (
 	"database/sql"
 	"errors"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/pagination"
 	"log"
@@ -348,12 +349,14 @@ func (h *handler) CreateCashVoucher(c *gin.Context) {
 	}
 
 	merchantID := int32(getMerchantID(c))
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
 	effectiveDate := req.EffectiveDate
 
 	// Verify store exists
 	var storeExists int
-	h.DB.QueryRow("SELECT COUNT(*) FROM store WHERE id = ?",
+	h.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM store WHERE id = ?",
 		req.StoreID).Scan(&storeExists)
 	if storeExists == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": "المخزن غير موجود"})
@@ -361,7 +364,7 @@ func (h *handler) CreateCashVoucher(c *gin.Context) {
 	}
 
 	// Get next voucher number for this merchant (atomic)
-	tx, err := h.DB.Begin()
+	tx, err := h.DB.BeginTx(ctx, nil)
 	if err != nil {
 		log.Printf("ERROR CreateCashVoucher begin tx: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في إنشاء السند"})
@@ -370,7 +373,7 @@ func (h *handler) CreateCashVoucher(c *gin.Context) {
 	defer tx.Rollback()
 
 	var nextNumber int
-	err = tx.QueryRow(
+	err = tx.QueryRowContext(ctx,
 		"SELECT COALESCE(MAX(voucher_number), 0) + 1 FROM cash_voucher WHERE merchant_id = ?",
 		merchantID,
 	).Scan(&nextNumber)
@@ -421,13 +424,36 @@ func (h *handler) CreateCashVoucher(c *gin.Context) {
 		return
 	}
 
+	id, _ := result.LastInsertId()
+	if err := audit.Record(handlerAuditContext(c), tx, audit.Entry{
+		BranchID:   uint64FromUint32Ptr(req.BranchID),
+		StoreID:    uint64FromInt32Ptr(req.StoreID),
+		EntityType: "cash_voucher",
+		EntityID:   strconv.FormatInt(id, 10),
+		Action:     "create",
+		NewValues: map[string]any{
+			"voucher_number": nextNumber,
+			"voucher_type":   req.VoucherType,
+			"amount":         req.Amount.String(),
+			"payment_method": paymentMethod,
+			"state":          0,
+			"recipient_type": req.RecipientType,
+			"recipient_name": req.RecipientName,
+			"store_id":       req.StoreID,
+			"branch_id":      req.BranchID,
+		},
+	}); err != nil {
+		log.Printf("ERROR CreateCashVoucher audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في إنشاء السند"})
+		return
+	}
+
 	if err := tx.Commit(); err != nil {
 		log.Printf("ERROR CreateCashVoucher commit: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في إنشاء السند"})
 		return
 	}
 
-	id, _ := result.LastInsertId()
 	c.JSON(http.StatusCreated, gin.H{
 		"id":             id,
 		"voucher_number": nextNumber,
@@ -460,15 +486,45 @@ func (h *handler) UpdateCashVoucher(c *gin.Context) {
 	}
 
 	merchantID := getMerchantID(c)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
 	effectiveDate := req.EffectiveDate
 
-	// Verify the voucher exists and is in draft state
-	var currentState int
-	err = h.DB.QueryRow(
-		"SELECT state FROM cash_voucher WHERE id = ? AND merchant_id = ?",
-		id, merchantID,
-	).Scan(&currentState)
+	paymentMethod := req.PaymentMethod
+	if paymentMethod == "" {
+		paymentMethod = "cash"
+	}
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR UpdateCashVoucher begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في تحديث السند"})
+		return
+	}
+	defer tx.Rollback()
+
+	// Lock and capture previous state + fields inside tx for accurate diff and race safety.
+	var (
+		currentState     int
+		oldVoucherType   string
+		oldAmount        decimal.Decimal
+		oldPaymentMethod string
+		oldRecipientType string
+		oldRecipientName string
+		oldStoreID       int32
+		oldBranchID      sql.NullInt64
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT state, voucher_type, amount, payment_method,
+		       recipient_type, recipient_name, store_id, branch_id
+		FROM cash_voucher
+		WHERE id = ? AND merchant_id = ?
+		FOR UPDATE
+	`, id, merchantID).Scan(
+		&currentState, &oldVoucherType, &oldAmount, &oldPaymentMethod,
+		&oldRecipientType, &oldRecipientName, &oldStoreID, &oldBranchID,
+	)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			c.JSON(http.StatusNotFound, gin.H{"detail": "السند غير موجود"})
@@ -483,12 +539,7 @@ func (h *handler) UpdateCashVoucher(c *gin.Context) {
 		return
 	}
 
-	paymentMethod := req.PaymentMethod
-	if paymentMethod == "" {
-		paymentMethod = "cash"
-	}
-
-	_, err = h.DB.Exec(`
+	res, err := tx.ExecContext(ctx, `
 		UPDATE cash_voucher SET
 			voucher_type = ?,
 			effective_date = ?,
@@ -519,6 +570,63 @@ func (h *handler) UpdateCashVoucher(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في تحديث السند"})
 		return
 	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("ERROR UpdateCashVoucher rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في تحديث السند"})
+		return
+	}
+	// Under MySQL default ClientFoundRows=false, an identical PUT on the locked draft row
+	// reports 0 affected rows. Commit cleanly as a no-op without writing a phantom audit entry.
+	if affected == 0 {
+		if err := tx.Commit(); err != nil {
+			log.Printf("ERROR UpdateCashVoucher commit: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في تحديث السند"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "updated"})
+		return
+	}
+
+	var branchIDPtr *uint64
+	if oldBranchID.Valid && oldBranchID.Int64 > 0 {
+		bid := uint64(oldBranchID.Int64)
+		branchIDPtr = &bid
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		BranchID:   branchIDPtr,
+		StoreID:    uint64FromInt32Ptr(req.StoreID),
+		EntityType: "cash_voucher",
+		EntityID:   strconv.Itoa(id),
+		Action:     "update",
+		OldValues: map[string]any{
+			"voucher_type":   oldVoucherType,
+			"amount":         oldAmount.String(),
+			"payment_method": oldPaymentMethod,
+			"recipient_type": oldRecipientType,
+			"recipient_name": oldRecipientName,
+			"store_id":       oldStoreID,
+		},
+		NewValues: map[string]any{
+			"voucher_type":   req.VoucherType,
+			"amount":         req.Amount.String(),
+			"payment_method": paymentMethod,
+			"recipient_type": req.RecipientType,
+			"recipient_name": req.RecipientName,
+			"store_id":       req.StoreID,
+		},
+	}); err != nil {
+		log.Printf("ERROR UpdateCashVoucher audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في تحديث السند"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR UpdateCashVoucher commit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في تحديث السند"})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "updated"})
 }
@@ -536,11 +644,21 @@ func (h *handler) DeleteCashVoucher(c *gin.Context) {
 	}
 
 	merchantID := getMerchantID(c)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
-	// Check state before delete
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR DeleteCashVoucher begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في حذف السند"})
+		return
+	}
+	defer tx.Rollback()
+
+	// Lock row inside tx and verify draft state before deleting.
 	var currentState int
-	err = h.DB.QueryRow(
-		"SELECT state FROM cash_voucher WHERE id = ? AND merchant_id = ?",
+	err = tx.QueryRowContext(ctx,
+		"SELECT state FROM cash_voucher WHERE id = ? AND merchant_id = ? FOR UPDATE",
 		id, merchantID,
 	).Scan(&currentState)
 	if err != nil {
@@ -557,12 +675,39 @@ func (h *handler) DeleteCashVoucher(c *gin.Context) {
 		return
 	}
 
-	_, err = h.DB.Exec(
+	res, err := tx.ExecContext(ctx,
 		"DELETE FROM cash_voucher WHERE id = ? AND merchant_id = ? AND state = 0",
 		id, merchantID,
 	)
 	if err != nil {
 		log.Printf("ERROR DeleteCashVoucher: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في حذف السند"})
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("ERROR DeleteCashVoucher rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في حذف السند"})
+		return
+	}
+	if affected == 0 {
+		c.JSON(http.StatusConflict, gin.H{"detail": "لا يمكن حذف سند غير مسودة"})
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "cash_voucher",
+		EntityID:   strconv.Itoa(id),
+		Action:     "delete",
+		OldValues:  map[string]any{"state": currentState},
+	}); err != nil {
+		log.Printf("ERROR DeleteCashVoucher audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في حذف السند"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR DeleteCashVoucher commit: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في حذف السند"})
 		return
 	}
@@ -592,10 +737,12 @@ func (h *handler) ApproveCashVoucher(c *gin.Context) {
 
 	merchantID := getMerchantID(c)
 	userID := getUserID(c)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
 	// Verify voucher exists and is in draft state
 	var currentState int
-	err = h.DB.QueryRow(
+	err = h.DB.QueryRowContext(ctx,
 		"SELECT state FROM cash_voucher WHERE id = ? AND merchant_id = ?",
 		id, merchantID,
 	).Scan(&currentState)
@@ -614,12 +761,48 @@ func (h *handler) ApproveCashVoucher(c *gin.Context) {
 	}
 
 	now := time.Now()
-	_, err = h.DB.Exec(`
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR ApproveCashVoucher begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في اعتماد السند"})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE cash_voucher SET state = 1, approved_by = ?, approved_at = ?
 		WHERE id = ? AND merchant_id = ? AND state = 0
 	`, userID, now, id, merchantID)
 	if err != nil {
 		log.Printf("ERROR ApproveCashVoucher update: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في اعتماد السند"})
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("ERROR ApproveCashVoucher rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في اعتماد السند"})
+		return
+	}
+	if affected == 0 {
+		c.JSON(http.StatusConflict, gin.H{"detail": "لا يمكن اعتماد سند ليس في حالة مسودة"})
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "cash_voucher",
+		EntityID:   strconv.Itoa(id),
+		Action:     "approve",
+		OldValues:  map[string]any{"state": 0},
+		NewValues:  map[string]any{"state": 1, "approved_by": userID},
+	}); err != nil {
+		log.Printf("ERROR ApproveCashVoucher audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في اعتماد السند"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR ApproveCashVoucher commit: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في اعتماد السند"})
 		return
 	}
@@ -646,10 +829,12 @@ func (h *handler) PostCashVoucher(c *gin.Context) {
 	}
 
 	merchantID := getMerchantID(c)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
 	// Verify voucher exists and is in approved state
 	var currentState int
-	err = h.DB.QueryRow(
+	err = h.DB.QueryRowContext(ctx,
 		"SELECT state FROM cash_voucher WHERE id = ? AND merchant_id = ?",
 		id, merchantID,
 	).Scan(&currentState)
@@ -667,12 +852,48 @@ func (h *handler) PostCashVoucher(c *gin.Context) {
 		return
 	}
 
-	_, err = h.DB.Exec(`
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR PostCashVoucher begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في ترحيل السند"})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE cash_voucher SET state = 2
 		WHERE id = ? AND merchant_id = ? AND state = 1
 	`, id, merchantID)
 	if err != nil {
 		log.Printf("ERROR PostCashVoucher update: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في ترحيل السند"})
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("ERROR PostCashVoucher rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في ترحيل السند"})
+		return
+	}
+	if affected == 0 {
+		c.JSON(http.StatusConflict, gin.H{"detail": "لا يمكن ترحيل سند غير معتمد"})
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "cash_voucher",
+		EntityID:   strconv.Itoa(id),
+		Action:     "post",
+		OldValues:  map[string]any{"state": 1},
+		NewValues:  map[string]any{"state": 2},
+	}); err != nil {
+		log.Printf("ERROR PostCashVoucher audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في ترحيل السند"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR PostCashVoucher commit: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في ترحيل السند"})
 		return
 	}

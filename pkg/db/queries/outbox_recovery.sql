@@ -16,7 +16,10 @@ SELECT
   last_error,
   created_at,
   published_at,
-  updated_at
+  updated_at,
+  traceparent,
+  request_id,
+  actor_user_id
 FROM outbox
 WHERE status = 'dead_letter'
 ORDER BY updated_at DESC, id DESC
@@ -37,7 +40,10 @@ SELECT
   last_error,
   created_at,
   published_at,
-  updated_at
+  updated_at,
+  traceparent,
+  request_id,
+  actor_user_id
 FROM outbox
 WHERE event_id = ?
 LIMIT 1;
@@ -57,7 +63,10 @@ SELECT
   last_error,
   created_at,
   published_at,
-  updated_at
+  updated_at,
+  traceparent,
+  request_id,
+  actor_user_id
 FROM outbox
 WHERE event_id = ?
 LIMIT 1

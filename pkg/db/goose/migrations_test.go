@@ -124,3 +124,55 @@ func TestEGSReservationMigrationNamesDaemonOwner(t *testing.T) {
 		t.Fatal("00005 must identify queue.SQLChain as the reservation owner")
 	}
 }
+
+func TestOutboxTraceContextMigrationAppendsColumns(t *testing.T) {
+	body, err := fs.ReadFile(FS, "00013_outbox_trace_context.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, down, found := strings.Cut(string(body), "-- +goose Down")
+	if !found {
+		t.Fatal("00013 missing -- +goose Down")
+	}
+	upLower := strings.ToLower(up)
+	if strings.Contains(upLower, " after ") {
+		t.Fatal("00013 must append columns without AFTER so sqlc SELECT * order matches MySQL")
+	}
+	for _, col := range []string{"traceparent", "request_id", "actor_user_id"} {
+		if !strings.Contains(upLower, col) || !strings.Contains(strings.ToLower(down), col) {
+			t.Errorf("00013 Up/Down must both reference %q", col)
+		}
+	}
+}
+
+func TestAuditLogsMigrationDefinesRequiredSchemaAndIndexes(t *testing.T) {
+	body, err := fs.ReadFile(FS, "00014_audit_logs.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, down, found := strings.Cut(string(body), "-- +goose Down")
+	if !found {
+		t.Fatal("00014 missing -- +goose Down")
+	}
+	upLower := strings.ToLower(up)
+	for _, token := range []string{
+		"create table if not exists audit_logs",
+		"occurred_at timestamp(6)",
+		"actor_user_id",
+		"old_values json",
+		"new_values json",
+		"changed_fields json",
+		"trace_id char(32)",
+		"idx_audit_entity_time",
+		"idx_audit_actor_time",
+		"idx_audit_time",
+		"idx_audit_trace",
+	} {
+		if !strings.Contains(upLower, token) {
+			t.Errorf("00014 Up missing %q", token)
+		}
+	}
+	if !strings.Contains(strings.ToLower(down), "drop table if exists audit_logs") {
+		t.Fatal("00014 Down must drop audit_logs")
+	}
+}

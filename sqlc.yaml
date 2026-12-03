@@ -121,3 +121,15 @@ sql:
               import : "time"
               type: "Time"
               pointer: true
+          - column: "audit_logs.old_values"
+            go_type:
+              import: "database/sql"
+              type: "NullString"
+          - column: "audit_logs.new_values"
+            go_type:
+              import: "database/sql"
+              type: "NullString"
+          - column: "audit_logs.changed_fields"
+            go_type:
+              import: "database/sql"
+              type: "NullString"

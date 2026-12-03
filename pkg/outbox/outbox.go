@@ -19,10 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	db "ifritah/web-service-gin/pkg/db/gen"
+	"ifritah/web-service-gin/pkg/observability"
 )
 
 // Event is one message to publish after the transaction that creates it commits.
@@ -35,6 +37,20 @@ type Event struct {
 	Subject string
 	// Payload is the message body, as JSON.
 	Payload json.RawMessage
+	// Traceparent is the W3C traceparent captured at enqueue time (optional; auto-filled from ctx).
+	Traceparent string
+	// RequestID is the originating HTTP X-Request-ID (optional; auto-filled from ctx).
+	RequestID string
+	// ActorUserID is the originating authenticated user ID (optional; auto-filled from ctx).
+	ActorUserID *int64
+}
+
+// PublishMeta carries persisted trace and actor correlation metadata from an outbox row
+// onto the transport message headers during async replay.
+type PublishMeta struct {
+	Traceparent string
+	RequestID   string
+	ActorUserID *int64
 }
 
 // Publisher sends one message. msgID is the event ID, so JetStream can drop a repeat.
@@ -42,9 +58,17 @@ type Publisher interface {
 	Publish(subject string, data []byte, msgID string) error
 }
 
+// MsgPublisher is an optional extension to Publisher that attaches correlation headers
+// (traceparent, x-request-id, x-enduser-id, x-tenant-id) to the published transport message.
+type MsgPublisher interface {
+	PublishMsg(ctx context.Context, subject string, data []byte, msgID string, meta PublishMeta) error
+}
+
 const (
-	maxErrorLen = 1024
-	maxBackoff  = 5 * time.Minute
+	maxErrorLen       = 1024
+	maxBackoff        = 5 * time.Minute
+	maxTraceparentLen = 128
+	maxRequestIDLen   = 64
 )
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -57,6 +81,38 @@ func Append(ctx context.Context, tx *sql.Tx, e Event) error {
 	if e.DocumentKey == "" || e.Subject == "" || !json.Valid(e.Payload) {
 		return errors.New("outbox: document key, subject and a JSON payload are required")
 	}
+
+	traceparent := strings.TrimSpace(e.Traceparent)
+	if traceparent == "" {
+		traceparent = strings.TrimSpace(observability.TraceparentFromContext(ctx))
+	}
+	var traceparentPtr *string
+	if traceparent != "" {
+		if len(traceparent) > maxTraceparentLen {
+			traceparent = traceparent[:maxTraceparentLen]
+		}
+		traceparentPtr = &traceparent
+	}
+
+	requestID := strings.TrimSpace(e.RequestID)
+	if requestID == "" {
+		requestID = strings.TrimSpace(observability.RequestIDFromContext(ctx))
+	}
+	var requestIDPtr *string
+	if requestID != "" {
+		if len(requestID) > maxRequestIDLen {
+			requestID = requestID[:maxRequestIDLen]
+		}
+		requestIDPtr = &requestID
+	}
+
+	actorID := sql.NullInt64{}
+	if e.ActorUserID != nil && *e.ActorUserID != 0 {
+		actorID = sql.NullInt64{Int64: *e.ActorUserID, Valid: true}
+	} else if uid, ok := observability.UserIDFromContext(ctx); ok {
+		actorID = sql.NullInt64{Int64: uid, Valid: true}
+	}
+
 	// The due time comes from the application clock, as the leases do. The column default would
 	// use the database clock, whose time zone can differ from UTC.
 	return db.New(tx).InsertOutboxEvent(ctx, db.InsertOutboxEventParams{
@@ -65,6 +121,9 @@ func Append(ctx context.Context, tx *sql.Tx, e Event) error {
 		Subject:       e.Subject,
 		Payload:       e.Payload,
 		NextAttemptAt: time.Now().UTC(),
+		Traceparent:   traceparentPtr,
+		RequestID:     requestIDPtr,
+		ActorUserID:   actorID,
 	})
 }
 
@@ -94,6 +153,7 @@ func (d *Drainer) DrainOnce(ctx context.Context) (int, error) {
 	if d.Owner == "" || d.BatchSize <= 0 || d.Lease <= 0 || d.MaxAttempts == 0 {
 		return 0, errors.New("outbox: drainer needs an owner, a batch size, a lease and max attempts")
 	}
+	start := time.Now()
 	now := d.now()
 	events, err := d.claim(ctx, now)
 	if err != nil {
@@ -101,9 +161,22 @@ func (d *Drainer) DrainOnce(ctx context.Context) (int, error) {
 	}
 	queries := db.New(d.DB)
 	var sent []uint64
+	var failedCount, deadLetterCount int
+	msgPub, hasMsgPub := d.Publisher.(MsgPublisher)
 	for _, ev := range events {
-		if pubErr := d.Publisher.Publish(ev.Subject, ev.Payload, ev.EventID); pubErr != nil {
+		var pubErr error
+		if hasMsgPub {
+			pubErr = msgPub.PublishMsg(ctx, ev.Subject, ev.Payload, ev.EventID, publishMetaFromRow(ev))
+		} else {
+			pubErr = d.Publisher.Publish(ev.Subject, ev.Payload, ev.EventID)
+		}
+		if pubErr != nil {
+			failedCount++
+			if ev.AttemptCount+1 >= d.MaxAttempts {
+				deadLetterCount++
+			}
 			if err := d.recordFailure(ctx, queries, ev, now, pubErr); err != nil {
+				observability.RecordOutboxDrain(0, failedCount, deadLetterCount, time.Since(start))
 				return 0, err
 			}
 			continue
@@ -111,6 +184,9 @@ func (d *Drainer) DrainOnce(ctx context.Context) (int, error) {
 		sent = append(sent, ev.ID)
 	}
 	if len(sent) == 0 {
+		if len(events) > 0 {
+			observability.RecordOutboxDrain(0, failedCount, deadLetterCount, time.Since(start))
+		}
 		return 0, nil
 	}
 	if err := queries.MarkOutboxEventsPublished(ctx, db.MarkOutboxEventsPublishedParams{
@@ -118,9 +194,26 @@ func (d *Drainer) DrainOnce(ctx context.Context) (int, error) {
 		LeaseOwner:  &d.Owner,
 		Ids:         sent,
 	}); err != nil {
+		observability.RecordOutboxDrain(0, failedCount, deadLetterCount, time.Since(start))
 		return 0, err
 	}
+	observability.RecordOutboxDrain(len(sent), failedCount, deadLetterCount, time.Since(start))
 	return len(sent), nil
+}
+
+func publishMetaFromRow(ev db.Outbox) PublishMeta {
+	meta := PublishMeta{}
+	if ev.Traceparent != nil {
+		meta.Traceparent = *ev.Traceparent
+	}
+	if ev.RequestID != nil {
+		meta.RequestID = *ev.RequestID
+	}
+	if ev.ActorUserID.Valid && ev.ActorUserID.Int64 != 0 {
+		uid := ev.ActorUserID.Int64
+		meta.ActorUserID = &uid
+	}
+	return meta
 }
 
 // claim leases up to BatchSize due events in one transaction. The pending events that are due come

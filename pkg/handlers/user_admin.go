@@ -15,6 +15,7 @@ package handlers
 
 import (
 	"database/sql"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
 	"ifritah/web-service-gin/pkg/pagination"
@@ -247,7 +248,17 @@ func (h *handler) CreateUser(c *gin.Context) {
 	}
 
 	fullName := req.FullName
-	res, err := h.queries.CreateUserAdmin(ctx, db.CreateUserAdminParams{
+	auditCtx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(auditCtx)
+	tx, err := h.DB.BeginTx(auditCtx, nil)
+	if err != nil {
+		log.Printf("CreateUser begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrCreateUser})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := h.queries.WithTx(tx).CreateUserAdmin(auditCtx, db.CreateUserAdminParams{
 		Username:  req.Username,
 		FullName:  &fullName,
 		Password:  string(hash),
@@ -263,6 +274,31 @@ func (h *handler) CreateUser(c *gin.Context) {
 		return
 	}
 	id, _ := res.LastInsertId()
+
+	if err := audit.Record(auditCtx, tx, audit.Entry{
+		EntityType: "user",
+		EntityID:   strconv.FormatInt(id, 10),
+		Action:     "create",
+		NewValues: map[string]any{
+			"username":   req.Username,
+			"full_name":  req.FullName,
+			"email":      req.Email,
+			"phone":      req.Phone,
+			"role":       req.Role,
+			"is_active":  active,
+			"company_id": companyID,
+		},
+	}); err != nil {
+		log.Printf("CreateUser audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrCreateUser})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("CreateUser commit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrCreateUser})
+		return
+	}
 
 	c.JSON(http.StatusCreated, gin.H{
 		"id":         id,
@@ -359,7 +395,31 @@ func (h *handler) UpdateUser(c *gin.Context) {
 		return
 	}
 
-	res, err := h.queries.UpdateUserAdmin(ctx, params)
+	var oldValues map[string]any
+	if before, beforeErr := h.queries.GetUserAdmin(ctx, int32(id)); beforeErr == nil {
+		oldValues = map[string]any{
+			"full_name":  before.FullName,
+			"email":      before.Email,
+			"phone":      before.Phone,
+			"role":       string(before.Role),
+			"is_active":  before.IsActive,
+			"company_id": before.CompanyID,
+		}
+	} else if beforeErr != sql.ErrNoRows {
+		log.Printf("UpdateUser read previous user: %v", beforeErr)
+	}
+
+	auditCtx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(auditCtx)
+	tx, err := h.DB.BeginTx(auditCtx, nil)
+	if err != nil {
+		log.Printf("UpdateUser begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := h.queries.WithTx(tx).UpdateUserAdmin(auditCtx, params)
 	if err != nil {
 		log.Printf("UpdateUser: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
@@ -368,6 +428,48 @@ func (h *handler) UpdateUser(c *gin.Context) {
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"detail": ErrUserNotFound})
+		return
+	}
+
+	newValues := make(map[string]any, len(oldValues))
+	for k, v := range oldValues {
+		newValues[k] = v
+	}
+	if req.FullName != nil {
+		newValues["full_name"] = *req.FullName
+	}
+	if req.Email != nil && *req.Email != "" {
+		newValues["email"] = *req.Email
+	}
+	if req.Phone != nil && *req.Phone != "" {
+		newValues["phone"] = *req.Phone
+	}
+	if req.Role != nil {
+		newValues["role"] = *req.Role
+	}
+	if req.IsActive != nil {
+		newValues["is_active"] = *req.IsActive
+	}
+	if req.CompanyID != nil {
+		cid := int32(*req.CompanyID)
+		newValues["company_id"] = &cid
+	}
+
+	if err := audit.Record(auditCtx, tx, audit.Entry{
+		EntityType: "user",
+		EntityID:   strconv.FormatInt(id, 10),
+		Action:     "update",
+		OldValues:  oldValues,
+		NewValues:  newValues,
+	}); err != nil {
+		log.Printf("UpdateUser audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("UpdateUser commit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"detail": "updated"})
@@ -410,8 +512,36 @@ func (h *handler) DeleteUser(c *gin.Context) {
 		}
 	}
 
-	if err := h.queries.DeactivateUser(ctx, int32(id)); err != nil {
+	auditCtx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(auditCtx)
+	tx, err := h.DB.BeginTx(auditCtx, nil)
+	if err != nil {
+		log.Printf("DeleteUser begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrDeleteUser})
+		return
+	}
+	defer tx.Rollback()
+
+	if err := h.queries.WithTx(tx).DeactivateUser(auditCtx, int32(id)); err != nil {
 		log.Printf("DeleteUser: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrDeleteUser})
+		return
+	}
+
+	if err := audit.Record(auditCtx, tx, audit.Entry{
+		EntityType: "user",
+		EntityID:   strconv.FormatInt(id, 10),
+		Action:     "deactivate",
+		OldValues:  map[string]any{"is_active": true, "role": string(role)},
+		NewValues:  map[string]any{"is_active": false, "role": string(role)},
+	}); err != nil {
+		log.Printf("DeleteUser audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrDeleteUser})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("DeleteUser commit: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrDeleteUser})
 		return
 	}
@@ -441,8 +571,18 @@ func (h *handler) AdminResetUserPassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrHashPassword})
 		return
 	}
-	ctx := c.Request.Context()
-	res, err := h.queries.UpdateUserPassword(ctx, db.UpdateUserPasswordParams{
+	auditCtx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(auditCtx)
+	tx, err := h.DB.BeginTx(auditCtx, nil)
+	if err != nil {
+		log.Printf("AdminResetUserPassword begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrResetPassword})
+		return
+	}
+	defer tx.Rollback()
+
+	qtx := h.queries.WithTx(tx)
+	res, err := qtx.UpdateUserPassword(auditCtx, db.UpdateUserPasswordParams{
 		Password: string(hash),
 		ID:       int32(id),
 	})
@@ -457,9 +597,27 @@ func (h *handler) AdminResetUserPassword(c *gin.Context) {
 		return
 	}
 
+	// Never store the raw password or bcrypt hash in audit_logs.
+	if err := audit.Record(auditCtx, tx, audit.Entry{
+		EntityType: "user",
+		EntityID:   strconv.FormatInt(id, 10),
+		Action:     "reset_password",
+		NewValues:  map[string]any{"sessions_revoked": true},
+	}); err != nil {
+		log.Printf("AdminResetUserPassword audit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrResetPassword})
+		return
+	}
+
 	// Invalidate all refresh tokens for this user so they have to log in again.
-	if err := h.queries.DeleteRefreshTokensForUser(ctx, int32(id)); err != nil {
+	if err := qtx.DeleteRefreshTokensForUser(auditCtx, int32(id)); err != nil {
 		log.Printf("AdminResetUserPassword: revoke refresh tokens: %v", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("AdminResetUserPassword commit: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrResetPassword})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"detail": "password reset"})

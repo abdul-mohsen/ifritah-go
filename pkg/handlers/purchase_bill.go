@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
+	"ifritah/web-service-gin/pkg/observability"
 	"ifritah/web-service-gin/pkg/pagination"
 	"log"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
 	"github.com/shopspring/decimal"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -63,7 +66,7 @@ func (h *handler) beginPurchaseBillTx(c *gin.Context, defaultState int32) (*purc
 	if req.EffectiveDate != nil {
 		eff = *req.EffectiveDate
 	}
-	tx, err := h.DB.Begin() //NOSONAR — caller defers tx.Rollback after consuming setup
+	tx, err := h.DB.BeginTx(c.Request.Context(), nil) //NOSONAR — caller defers tx.Rollback after consuming setup
 	if err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return nil, false
@@ -222,6 +225,29 @@ func finalizePurchaseBill(h *handler, c *gin.Context, setup *purchaseBillSetup, 
 	}
 	if err := recordPurchaseBillStockMovements(setup.qtx, c, id, request, enforcement, int32(setup.session.id)); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": err.Error(), "type": "stock_error"})
+		return false
+	}
+	auditAction := "create"
+	if operation == "UpdatePurchaseBill" {
+		auditAction = "update"
+	}
+	if err := audit.Record(handlerAuditContext(c), setup.tx, audit.Entry{
+		StoreID:    uint64FromInt32Ptr(request.StoreId),
+		EntityType: "purchase_bill",
+		EntityID:   strconv.FormatUint(id, 10),
+		Action:     auditAction,
+		NewValues: map[string]any{
+			"supplier_id":              request.SupplierId,
+			"supplier_sequence_number": request.SupplierSequenceNumber,
+			"store_id":                 request.StoreId,
+			"state":                    request.State,
+			"discount":                 request.Discount.String(),
+			"payment_method":           request.PaymentMethod,
+			"line_count":               len(request.Products) + len(request.ManualProducts),
+		},
+	}); err != nil {
+		log.Printf("%s audit: %v", operation, err)
+		c.AbortWithError(http.StatusInternalServerError, err)
 		return false
 	}
 	if err := setup.tx.Commit(); err != nil {
@@ -643,14 +669,30 @@ func (h *handler) DeletePurchaseBillDetail(c *gin.Context) {
 	pbID := uint64(PbID)
 
 	userSession := GetSessionInfo(c)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	observability.EnrichSpan(ctx,
+		attribute.String("erp.doc_type", "purchase_bill"),
+		attribute.String("erp.doc_id", strconv.FormatUint(pbID, 10)),
+	)
 
-	tx, err := h.DB.Begin()
+	tx, err := h.DB.BeginTx(ctx, nil)
 	if err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
 	defer tx.Rollback()
 	qtx := h.queries.WithTx(tx)
+
+	prevState, stateErr := qtx.GetPurchaseBillStateForUpdate(ctx, pbID)
+	if errors.Is(stateErr, sql.ErrNoRows) {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	if stateErr != nil {
+		c.AbortWithError(http.StatusInternalServerError, stateErr)
+		return
+	}
 
 	// ── Stock tracking: reverse stock BEFORE deleting (need PB data intact) ──
 	if err := h.reversePurchaseMovements(qtx, c, pbID, int32(userSession.id)); err != nil {
@@ -663,7 +705,7 @@ func (h *handler) DeletePurchaseBillDetail(c *gin.Context) {
 	}
 
 	// Soft-delete the purchase bill
-	res, err := qtx.SoftDeletePurchaseBill(c.Request.Context(), pbID)
+	res, err := qtx.SoftDeletePurchaseBill(ctx, pbID)
 	if err != nil {
 		c.AbortWithError(http.StatusBadRequest, err)
 		return
@@ -677,6 +719,18 @@ func (h *handler) DeletePurchaseBillDetail(c *gin.Context) {
 
 	if affectedRows == 0 {
 		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "purchase_bill",
+		EntityID:   strconv.FormatUint(pbID, 10),
+		Action:     "delete",
+		OldValues:  map[string]any{"state": prevState},
+		NewValues:  map[string]any{"state": -1},
+	}); err != nil {
+		log.Printf("DeletePurchaseBillDetail audit: %v", err)
+		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
 

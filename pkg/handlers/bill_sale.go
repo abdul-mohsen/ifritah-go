@@ -7,15 +7,19 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 	"github.com/shopspring/decimal"
+	"go.opentelemetry.io/otel/attribute"
 
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/identity"
 	"ifritah/web-service-gin/pkg/model"
+	"ifritah/web-service-gin/pkg/observability"
 )
 
 // A sale whose request id was already used for other content, or for another bill, is answered with this code.
@@ -95,7 +99,14 @@ func (h *handler) saveSale(c *gin.Context, request *model.AddBillRequest, draftI
 		return 0, false
 	}
 
-	tx, err := h.DB.Begin()
+	ctx := observability.WithBranchID(handlerAuditContext(c), uint64(request.BranchID))
+	if request.StoreId > 0 {
+		ctx = observability.WithStoreID(ctx, uint64(request.StoreId))
+	}
+	c.Set("branch_id", uint64(request.BranchID))
+	c.Request = c.Request.WithContext(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
 	if err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return 0, false
@@ -174,6 +185,64 @@ func (h *handler) finishSale(c *gin.Context, tx *sql.Tx, qtx *db.Queries, reques
 		return false
 	}
 	if !recordSalePayment(c, qtx, request, sale.billID, draftID, userID) {
+		return false
+	}
+
+	ctx := observability.WithBranchID(handlerAuditContext(c), uint64(request.BranchID))
+	if request.StoreId > 0 {
+		ctx = observability.WithStoreID(ctx, uint64(request.StoreId))
+	}
+	c.Set("branch_id", uint64(request.BranchID))
+	c.Request = c.Request.WithContext(ctx)
+
+	spanAttrs := []attribute.KeyValue{
+		attribute.String("erp.doc_type", "bill"),
+		attribute.String("erp.doc_id", strconv.FormatUint(sale.billID, 10)),
+	}
+	if sale.identity.PosID != "" {
+		spanAttrs = append(spanAttrs, attribute.String("pos.id", sale.identity.PosID))
+	}
+	if sale.identity.BillRequestID != "" {
+		spanAttrs = append(spanAttrs, attribute.String("bill_request_id", sale.identity.BillRequestID))
+	}
+	observability.EnrichSpan(ctx, spanAttrs...)
+
+	action := "create_draft"
+	if request.State > 0 {
+		action = "finalize"
+	} else if draftID != nil {
+		action = "update_draft"
+	}
+	auditPayload := map[string]any{
+		"state":            request.State,
+		"store_id":         request.StoreId,
+		"branch_id":        request.BranchID,
+		"payment_method":   request.PaymentMethod,
+		"discount":         request.Discount.String(),
+		"maintenance_cost": request.MaintenanceCost.String(),
+		"paid_amount":      request.PaidAmount.String(),
+		"line_count":       len(request.Products) + len(request.ManualProducts),
+	}
+	if sale.number > 0 {
+		auditPayload["sequence_number"] = sale.number
+	}
+	if sale.identity.InvoiceUUID != "" {
+		auditPayload["invoice_uuid"] = sale.identity.InvoiceUUID
+	}
+	if request.ClientID != nil {
+		auditPayload["client_id"] = *request.ClientID
+	}
+	if err := audit.Record(ctx, tx, audit.Entry{
+		BranchID:   uint64FromUint32Ptr(request.BranchID),
+		StoreID:    uint64FromInt32Ptr(request.StoreId),
+		PosID:      sale.identity.PosID,
+		EntityType: "bill",
+		EntityID:   strconv.FormatUint(sale.billID, 10),
+		Action:     action,
+		NewValues:  auditPayload,
+	}); err != nil {
+		log.Printf("sale audit: %v", err)
+		c.AbortWithError(http.StatusInternalServerError, err)
 		return false
 	}
 	if err := tx.Commit(); err != nil {

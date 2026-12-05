@@ -39,13 +39,13 @@ INSERT INTO cash_voucher (
   state, reference_type, reference_id,
   recipient_type, recipient_id, recipient_name,
   description, note, bank_name, bank_account, transaction_reference,
-  store_id, merchant_id, branch_id, created_by, approved_by
+  store_id, merchant_id, branch_id, created_by, approved_by, updated_by
 ) VALUES (
   ?, ?, ?, ?, ?,
   0, ?, ?,
   ?, ?, ?,
   ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?
+  ?, ?, ?, ?, ?, ?
 );
 
 -- name: UpdateCashVoucher :exec
@@ -64,7 +64,8 @@ UPDATE cash_voucher SET
   bank_name = ?,
   bank_account = ?,
   transaction_reference = ?,
-  store_id = ?
+  store_id = ?,
+  updated_by = ?
 WHERE id = ? AND merchant_id = ? AND state = 0;
 
 -- name: DeleteCashVoucher :exec
@@ -74,11 +75,12 @@ DELETE FROM cash_voucher WHERE id = ? AND merchant_id = ? AND state = 0;
 UPDATE cash_voucher SET
   state = 1,
   approved_by = ?,
-  approved_at = NOW()
+  approved_at = NOW(),
+  updated_by = ?
 WHERE id = ? AND merchant_id = ? AND state = 0;
 
 -- name: PostCashVoucher :exec
-UPDATE cash_voucher SET state = 2
+UPDATE cash_voucher SET state = 2, updated_by = ?
 WHERE id = ? AND merchant_id = ? AND state = 1;
 
 -- name: GetNextVoucherNumber :one

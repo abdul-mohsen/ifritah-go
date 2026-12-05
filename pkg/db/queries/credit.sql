@@ -15,8 +15,12 @@ user_phone_number,
 company.name as company_name,
 company.vat_registration_number,
 store.address_name,
+cn.id as credit_note_id,
 cn.state as credit_state,
 cn.note as credit_note,
+cn.created_by,
+cn.updated_by,
+cn.created_at,
 COALESCE(
   (SELECT JSON_ARRAYAGG(
 	  JSON_OBJECT(
@@ -38,4 +42,4 @@ WHERE b.id = ?
 LIMIT 1;
 
 -- name: InsertCreditNote :execresult
-INSERT INTO credit_note (bill_id, state, note) VALUES (?, ?, ?)
+INSERT INTO credit_note (bill_id, state, note, created_by, updated_by) VALUES (?, ?, ?, ?, ?);

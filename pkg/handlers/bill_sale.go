@@ -337,12 +337,15 @@ func recordSalePayment(c *gin.Context, qtx *db.Queries, request *model.AddBillRe
 // draft cannot both see it open.
 func openSaleBill(c *gin.Context, qtx *db.Queries, request *model.AddBillRequest, draftID *uint64, userID int32) (uint64, bool, bool) {
 	if draftID == nil {
+		actor := actorUserIDPtrOrFallback(c.Request.Context(), userID)
 		res, err := qtx.CreateBill(c.Request.Context(), db.CreateBillParams{
 			EffectiveDate:   effectiveDateOr(nil),
 			StoreID:         request.StoreId,
 			MerchantID:      userID,
 			Discount:        decimal.Zero,
 			MaintenanceCost: decimal.Zero,
+			CreatedBy:       actor,
+			UpdatedBy:       actor,
 		})
 		if err != nil {
 			c.AbortWithError(http.StatusInternalServerError, err)
@@ -470,5 +473,6 @@ func updateSaleBill(c *gin.Context, qtx *db.Queries, request *model.AddBillReque
 		RequestFingerprint:        nullableString(ident.Fingerprint),
 		RequestFingerprintVersion: identity.FingerprintVersion,
 		AmountPaid:                request.PaidAmount,
+		UpdatedBy:                 actorUserIDPtrOrFallback(c.Request.Context(), userID),
 	})
 }

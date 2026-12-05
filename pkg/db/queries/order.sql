@@ -1,7 +1,7 @@
 -- name: GetOrders :many
 SELECT o.id, o.sequence_number, o.client_id, COALESCE(o.customer_name, '') AS customer_name,
        o.store_id, o.status, o.total, COALESCE(o.note, '') AS note,
-       o.created_by, o.created_at, o.updated_at,
+       o.created_by, o.updated_by, o.created_at, o.updated_at,
        COALESCE(c.name, o.customer_name, '') AS client_name
 FROM orders o
 LEFT JOIN client c ON c.id = o.client_id
@@ -20,7 +20,7 @@ LIMIT ?;
 -- name: GetOrderByID :one
 SELECT o.id, o.sequence_number, o.client_id, COALESCE(o.customer_name, '') AS customer_name,
        o.store_id, o.status, o.total, COALESCE(o.note, '') AS note,
-       o.created_by,
+       o.created_by, o.updated_by,
        DATE_FORMAT(o.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
        DATE_FORMAT(o.updated_at, '%Y-%m-%dT%H:%i:%s') AS updated_at,
        COALESCE(c.name, o.customer_name, '') AS client_name,
@@ -57,8 +57,8 @@ SELECT COUNT(*) FROM orders WHERE sequence_number = ? AND id != ?;
 
 -- name: CreateOrder :execresult
 INSERT INTO orders (sequence_number, client_id, customer_name, store_id,
-                    status, total, note, created_by)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    status, total, note, created_by, updated_by)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: CreateOrderItem :exec
 INSERT INTO order_items (order_id, part_id, part_name, quantity, unit_price, line_total)
@@ -66,7 +66,7 @@ VALUES (?, ?, ?, ?, ?, ?);
 
 -- name: UpdateOrder :exec
 UPDATE orders SET sequence_number = ?, client_id = ?, customer_name = ?,
-       store_id = ?, status = ?, total = ?, note = ?
+       store_id = ?, status = ?, total = ?, note = ?, updated_by = ?
 WHERE id = ?;
 
 -- name: DeleteOrderItemsByOrderID :exec

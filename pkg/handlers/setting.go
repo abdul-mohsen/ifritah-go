@@ -31,10 +31,13 @@ package handlers
 
 import (
 	"database/sql"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
+	"ifritah/web-service-gin/pkg/observability"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -121,6 +124,17 @@ var settingCategories = map[string]string{
 	"whatsapp_access_token":        "integrations",
 	"whatsapp_api_version":         "integrations",
 	"whatsapp_invoice_message":     "integrations",
+}
+
+var secretSettingKeys = map[string]bool{
+	"whatsapp_access_token": true,
+}
+
+func isSecretSettingKey(key string) bool {
+	if key == "require_strong_password" {
+		return false
+	}
+	return secretSettingKeys[key] || observability.IsSensitiveKey(key)
 }
 
 func maskSettingValue(key, value string) string {
@@ -217,38 +231,104 @@ func (h *handler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 	userID := int32(GetSessionInfo(c).id)
+	if actor := actorUserIDPtr(ctx); actor != nil {
+		userID = *actor
+	}
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("UpdateSettings begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update settings"})
+		return
+	}
+	defer tx.Rollback()
+	qtx := h.queries.WithTx(tx)
+
+	keys := make([]string, 0, len(req.Settings))
+	for k := range req.Settings {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 
 	updated := 0
-	for key, value := range req.Settings {
+	auditedValues := make(map[string]any)
+	var maskedRotated []string
+	var maskedPreserved []string
+	for _, key := range keys {
+		value := req.Settings[key]
 		// Only allow keys that belong to the requested category (whitelist)
 		cat, known := settingCategories[key]
 		if !known || cat != req.Category {
 			continue
 		}
 
+		preserved := false
 		if shouldPreserveSettingValue(key, value) {
-			existingValue, err := h.queries.GetSettingValue(c.Request.Context(), key)
+			existingValue, err := qtx.GetSettingValue(ctx, key)
 			if err != nil && err != sql.ErrNoRows {
-				log.Printf("UpdateSettings: %v", err)
+				log.Printf("UpdateSettings: %s", sanitizeForLog(err.Error()))
 				continue
 			}
 			if strings.TrimSpace(existingValue) == "" {
 				continue
 			}
 			value = existingValue
+			preserved = true
 		}
 
-		err := h.queries.UpsertSetting(c.Request.Context(), db.UpsertSettingParams{
+		err := qtx.UpsertSetting(ctx, db.UpsertSettingParams{
 			SettingKey: key,
 			Value:      &value,
 			UpdatedBy:  &userID,
 		})
 		if err != nil {
-			log.Printf("UpdateSettings: %v", err)
+			log.Printf("UpdateSettings: %s", sanitizeForLog(err.Error()))
 			continue
 		}
 		updated++
+		switch {
+		case isSecretSettingKey(key):
+			if preserved {
+				maskedPreserved = append(maskedPreserved, key)
+			} else {
+				maskedRotated = append(maskedRotated, key)
+			}
+		case key == "require_strong_password":
+			// Use a non-secret policy alias so observability.StripSensitive does not strip
+			// this boolean toggle due to the "password" substring in its setting key.
+			auditedValues["require_strong_pwd_policy"] = value
+		default:
+			auditedValues[key] = value
+		}
+	}
+
+	if len(maskedRotated) > 0 {
+		auditedValues["masked_values_rotated"] = maskedRotated
+	}
+	if len(maskedPreserved) > 0 {
+		auditedValues["masked_values_preserved"] = maskedPreserved
+	}
+
+	if updated > 0 {
+		if err := audit.Record(ctx, tx, audit.Entry{
+			EntityType: "settings",
+			EntityID:   req.Category,
+			Action:     "update",
+			NewValues:  auditedValues,
+		}); err != nil {
+			log.Printf("UpdateSettings audit: %s", sanitizeForLog(err.Error()))
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update settings"})
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("UpdateSettings commit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update settings"})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{

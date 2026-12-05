@@ -20,9 +20,20 @@ func TestUpdateSettingsPersistsPBPDFRequired(t *testing.T) {
 	h, mock, cleanup := newPurchaseBillTestHandler(t)
 	defer cleanup()
 
+	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO settings").
 		WithArgs("pb_pdf_required", "optional", int32(7)).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("INSERT INTO audit_logs").
+		WithArgs(
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			"settings", "invoice", "update",
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+		).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
 
 	body := `{"category":"invoice","settings":{"pb_pdf_required":"optional"}}`
 	w := runPurchaseBillRequest(t, h.UpdateSettings, http.MethodPut, "/api/v2/settings", body)
@@ -77,9 +88,20 @@ func TestUpdateSettingsPersistsDefaultMarkupPercentage(t *testing.T) {
 	h, mock, cleanup := newPurchaseBillTestHandler(t)
 	defer cleanup()
 
+	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO settings").
 		WithArgs("default_markup_percentage", "25", int32(7)).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("INSERT INTO audit_logs").
+		WithArgs(
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			"settings", "inventory", "update",
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+		).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
 
 	body := `{"category":"inventory","settings":{"default_markup_percentage":"25"}}`
 	w := runPurchaseBillRequest(t, h.UpdateSettings, http.MethodPut, "/api/v2/settings", body)
@@ -89,6 +111,34 @@ func TestUpdateSettingsPersistsDefaultMarkupPercentage(t *testing.T) {
 	}
 	if !containsUpdatedOne(w.Body.String()) {
 		t.Fatalf(`expected {"updated":1} (default_markup_percentage must be persisted), got: %s`, w.Body.String())
+	}
+	assertMockExpectations(t, mock)
+}
+
+func TestUpdateSettingsAuditsRequireStrongPasswordPolicyToggle(t *testing.T) {
+	h, mock, cleanup := newPurchaseBillTestHandler(t)
+	defer cleanup()
+
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO settings").
+		WithArgs("require_strong_password", "true", int32(7)).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("INSERT INTO audit_logs").
+		WithArgs(
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			"settings", "security", "update",
+			sqlmock.AnyArg(), `{"require_strong_pwd_policy":"true"}`, `["require_strong_pwd_policy"]`,
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+		).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	body := `{"category":"security","settings":{"require_strong_password":"true"}}`
+	w := runPurchaseBillRequest(t, h.UpdateSettings, http.MethodPut, "/api/v2/settings", body)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", w.Code, http.StatusOK, w.Body.String())
 	}
 	assertMockExpectations(t, mock)
 }

@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"database/sql"
+	"ifritah/web-service-gin/pkg/audit"
 	"ifritah/web-service-gin/pkg/pagination"
 	"log"
 	"net/http"
@@ -183,6 +185,10 @@ func (h *handler) GetStore(c *gin.Context) {
 		AdditionalNum  string `json:"additional_number"`
 		UnitNumber     string `json:"unit_number"`
 		Country        string `json:"country"`
+		CreatedBy      *int32 `json:"created_by"`
+		UpdatedBy      *int32 `json:"updated_by"`
+		CreatedByName  string `json:"created_by_name,omitempty"`
+		UpdatedByName  string `json:"updated_by_name,omitempty"`
 		CreatedAt      string `json:"created_at"`
 		UpdatedAt      string `json:"updated_at"`
 	}
@@ -196,6 +202,7 @@ func (h *handler) GetStore(c *gin.Context) {
 		       COALESCE(s.region,''), COALESCE(s.postal_code,''),
 		       COALESCE(s.additional_number,''), COALESCE(s.unit_number,''),
 		       COALESCE(s.country,'SA'),
+		       s.created_by, s.updated_by,
 		       s.created_at, s.updated_at
 		FROM store s
 		LEFT JOIN branches b ON b.id = s.branch_id
@@ -204,13 +211,14 @@ func (h *handler) GetStore(c *gin.Context) {
 		&s.BranchID, &s.BranchName, &s.AddressName,
 		&s.BuildingNumber, &s.StreetName, &s.District, &s.City,
 		&s.Region, &s.PostalCode, &s.AdditionalNum, &s.UnitNumber,
-		&s.Country, &s.CreatedAt, &s.UpdatedAt)
+		&s.Country, &s.CreatedBy, &s.UpdatedBy, &s.CreatedAt, &s.UpdatedAt)
 	if err != nil {
 		log.Printf("GetStore: %v", err)
 		c.JSON(http.StatusNotFound, gin.H{"detail": "store not found"})
 		return
 	}
 
+	s.CreatedByName, s.UpdatedByName = h.resolveActorNames(c.Request.Context(), s.CreatedBy, s.UpdatedBy)
 	c.JSON(http.StatusOK, gin.H{"detail": s})
 }
 
@@ -256,14 +264,28 @@ func (h *handler) CreateStore(c *gin.Context) {
 		country = "SA"
 	}
 
-	result, err := h.DB.Exec(`
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	actor := actorNullInt32(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR CreateStore begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to create store"})
+		return
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `
 		INSERT INTO store (name, company_id, branch_id, address_name,
 		       building_number, street_name, district, city, region,
-		       postal_code, additional_number, unit_number, country)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		       postal_code, additional_number, unit_number, country,
+		       created_by, updated_by)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, req.Name, companyID, req.BranchID, req.AddressName,
 		req.BuildingNumber, req.StreetName, req.District, req.City,
-		req.Region, req.PostalCode, req.AdditionalNum, req.UnitNumber, country)
+		req.Region, req.PostalCode, req.AdditionalNum, req.UnitNumber, country,
+		actor, actor)
 	if err != nil {
 		log.Printf("ERROR CreateStore: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to create store"})
@@ -271,6 +293,49 @@ func (h *handler) CreateStore(c *gin.Context) {
 	}
 
 	id, _ := result.LastInsertId()
+	var branchIDPtr *uint64
+	if req.BranchID != nil && *req.BranchID > 0 {
+		bid := uint64(*req.BranchID)
+		branchIDPtr = &bid
+	}
+	var storeIDPtr *uint64
+	if id > 0 {
+		sid := uint64(id)
+		storeIDPtr = &sid
+	}
+	if err := audit.Record(ctx, tx, audit.Entry{
+		BranchID:   branchIDPtr,
+		StoreID:    storeIDPtr,
+		EntityType: "store",
+		EntityID:   strconv.FormatInt(id, 10),
+		Action:     "create",
+		NewValues: map[string]any{
+			"name":              req.Name,
+			"company_id":        companyID,
+			"branch_id":         req.BranchID,
+			"address_name":      req.AddressName,
+			"building_number":   req.BuildingNumber,
+			"street_name":       req.StreetName,
+			"district":          req.District,
+			"city":              req.City,
+			"region":            req.Region,
+			"postal_code":       req.PostalCode,
+			"additional_number": req.AdditionalNum,
+			"unit_number":       req.UnitNumber,
+			"country":           country,
+		},
+	}); err != nil {
+		log.Printf("ERROR CreateStore audit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to create store"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR CreateStore commit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to create store"})
+		return
+	}
+
 	c.JSON(http.StatusCreated, gin.H{
 		"detail": gin.H{
 			"id":   id,
@@ -328,17 +393,119 @@ func (h *handler) UpdateStore(c *gin.Context) {
 		country = "SA"
 	}
 
-	_, err = h.DB.Exec(`
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR UpdateStore begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update store"})
+		return
+	}
+	defer tx.Rollback()
+
+	var oldValues map[string]any
+	var (
+		oldName, oldAddressName, oldBuilding, oldStreet, oldDistrict string
+		oldCity, oldRegion, oldPostal, oldAdditional, oldUnit        string
+		oldCountry                                                   string
+		oldCompanyID                                                 *int
+		oldBranchID                                                  *int
+	)
+	if scanErr := tx.QueryRowContext(ctx, `
+		SELECT name, company_id, branch_id, COALESCE(address_name,''),
+		       COALESCE(building_number,''), COALESCE(street_name,''),
+		       COALESCE(district,''), COALESCE(city,''), COALESCE(region,''),
+		       COALESCE(postal_code,''), COALESCE(additional_number,''),
+		       COALESCE(unit_number,''), COALESCE(country,'SA')
+		FROM store WHERE id = ?
+	`, id).Scan(
+		&oldName, &oldCompanyID, &oldBranchID, &oldAddressName,
+		&oldBuilding, &oldStreet, &oldDistrict, &oldCity, &oldRegion,
+		&oldPostal, &oldAdditional, &oldUnit, &oldCountry,
+	); scanErr == nil {
+		oldValues = map[string]any{
+			"name":              oldName,
+			"company_id":        oldCompanyID,
+			"branch_id":         oldBranchID,
+			"address_name":      oldAddressName,
+			"building_number":   oldBuilding,
+			"street_name":       oldStreet,
+			"district":          oldDistrict,
+			"city":              oldCity,
+			"region":            oldRegion,
+			"postal_code":       oldPostal,
+			"additional_number": oldAdditional,
+			"unit_number":       oldUnit,
+			"country":           oldCountry,
+		}
+	} else if scanErr != sql.ErrNoRows {
+		log.Printf("UpdateStore read previous store: %v", scanErr)
+	}
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE store SET name=?, company_id=?, branch_id=?, address_name=?,
 		       building_number=?, street_name=?, district=?, city=?, region=?,
-		       postal_code=?, additional_number=?, unit_number=?, country=?
+		       postal_code=?, additional_number=?, unit_number=?, country=?,
+		       updated_by=?
 		WHERE id=?
 	`, req.Name, companyID, req.BranchID, req.AddressName,
 		req.BuildingNumber, req.StreetName, req.District, req.City,
 		req.Region, req.PostalCode, req.AdditionalNum, req.UnitNumber,
-		country, id)
+		country, actorNullInt32(ctx), id)
 	if err != nil {
 		log.Printf("ERROR UpdateStore: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update store"})
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("ERROR UpdateStore rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update store"})
+		return
+	}
+	if affected > 0 {
+		var branchIDPtr *uint64
+		if req.BranchID != nil && *req.BranchID > 0 {
+			bid := uint64(*req.BranchID)
+			branchIDPtr = &bid
+		}
+		var storeIDPtr *uint64
+		if id > 0 {
+			sid := uint64(id)
+			storeIDPtr = &sid
+		}
+		if err := audit.Record(ctx, tx, audit.Entry{
+			BranchID:   branchIDPtr,
+			StoreID:    storeIDPtr,
+			EntityType: "store",
+			EntityID:   strconv.Itoa(id),
+			Action:     "update",
+			OldValues:  oldValues,
+			NewValues: map[string]any{
+				"name":              req.Name,
+				"company_id":        companyID,
+				"branch_id":         req.BranchID,
+				"address_name":      req.AddressName,
+				"building_number":   req.BuildingNumber,
+				"street_name":       req.StreetName,
+				"district":          req.District,
+				"city":              req.City,
+				"region":            req.Region,
+				"postal_code":       req.PostalCode,
+				"additional_number": req.AdditionalNum,
+				"unit_number":       req.UnitNumber,
+				"country":           country,
+			},
+		}); err != nil {
+			log.Printf("ERROR UpdateStore audit: %s", sanitizeForLog(err.Error()))
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update store"})
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR UpdateStore commit: %s", sanitizeForLog(err.Error()))
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update store"})
 		return
 	}
@@ -377,16 +544,54 @@ func (h *handler) DeleteStore(c *gin.Context) {
 		return
 	}
 
-	res, err := h.DB.Exec("DELETE FROM store WHERE id = ?", id)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR DeleteStore begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete store"})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, "DELETE FROM store WHERE id = ?", id)
 	if err != nil {
 		log.Printf("ERROR DeleteStore: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete store"})
 		return
 	}
 
-	affected, _ := res.RowsAffected()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("ERROR DeleteStore rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete store"})
+		return
+	}
 	if affected == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"detail": "store not found"})
+		return
+	}
+
+	var storeIDPtr *uint64
+	if id > 0 {
+		sid := uint64(id)
+		storeIDPtr = &sid
+	}
+	if err := audit.Record(ctx, tx, audit.Entry{
+		StoreID:    storeIDPtr,
+		EntityType: "store",
+		EntityID:   strconv.Itoa(id),
+		Action:     "delete",
+	}); err != nil {
+		log.Printf("ERROR DeleteStore audit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete store"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR DeleteStore commit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete store"})
 		return
 	}
 

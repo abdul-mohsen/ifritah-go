@@ -54,7 +54,7 @@ LIMIT 1;
 UPDATE password_reset_tokens SET used_at = NOW() WHERE id = ?;
 
 -- name: UpdateUserPassword :execresult
-UPDATE user SET password = ? WHERE id = ?;
+UPDATE user SET password = ?, updated_by = ? WHERE id = ?;
 
 -- name: DeleteSessionsForUser :exec
 DELETE FROM sessions WHERE user_id = ?;
@@ -63,7 +63,8 @@ DELETE FROM sessions WHERE user_id = ?;
 SELECT u.id, u.username, COALESCE(u.full_name,'') AS full_name,
        COALESCE(u.email,'') AS email, COALESCE(u.phone,'') AS phone,
        u.role, u.is_active, u.company_id,
-       CAST(COALESCE(DATE_FORMAT(u.last_login, '%Y-%m-%dT%H:%i:%sZ'), '') AS CHAR(40)) AS last_login
+       CAST(COALESCE(DATE_FORMAT(u.last_login, '%Y-%m-%dT%H:%i:%sZ'), '') AS CHAR(40)) AS last_login,
+       u.created_by, u.updated_by, u.created_at, u.updated_at
 FROM user u
 WHERE (sqlc.narg('query_like') IS NULL
        OR u.username                   LIKE sqlc.narg('query_like')
@@ -79,8 +80,12 @@ LIMIT ?;
 -- name: GetUserAdmin :one
 SELECT id, username, COALESCE(full_name,'') AS full_name, COALESCE(email,'') AS email,
        COALESCE(phone,'') AS phone, role, is_active, company_id,
-       DATE_FORMAT(last_login, '%Y-%m-%dT%H:%i:%sZ') AS last_login
+       DATE_FORMAT(last_login, '%Y-%m-%dT%H:%i:%sZ') AS last_login,
+       created_by, updated_by, created_at, updated_at
 FROM user WHERE id = ?;
+
+-- name: GetUsernamesByIDs :many
+SELECT id, username FROM user WHERE id IN (sqlc.slice('ids'));
 
 -- name: GetUserCompanyID :one
 SELECT company_id FROM user WHERE id = ?;
@@ -92,7 +97,7 @@ SELECT role FROM user WHERE id = ?;
 SELECT COUNT(*) FROM user WHERE role = 'admin' AND is_active = 1;
 
 -- name: CreateUserAdmin :execresult
-INSERT INTO user (username, full_name, password, email, phone, company_id, is_active, role)
+INSERT INTO user (username, full_name, password, email, phone, company_id, is_active, role, created_by, updated_by)
 VALUES (
     sqlc.arg('username'),
     sqlc.arg('full_name'),
@@ -101,7 +106,9 @@ VALUES (
     NULLIF(sqlc.arg('phone'), ''),
     sqlc.narg('company_id'),
     sqlc.arg('is_active'),
-    sqlc.arg('role')
+    sqlc.arg('role'),
+    sqlc.narg('created_by'),
+    sqlc.narg('updated_by')
 );
 
 -- name: UpdateUserAdmin :execresult
@@ -111,11 +118,12 @@ UPDATE user SET
     phone      = COALESCE(sqlc.narg('phone'),      phone),
     role       = COALESCE(sqlc.narg('role'),       role),
     is_active  = COALESCE(sqlc.narg('is_active'),  is_active),
-    company_id = COALESCE(sqlc.narg('company_id'), company_id)
+    company_id = COALESCE(sqlc.narg('company_id'), company_id),
+    updated_by = COALESCE(sqlc.narg('updated_by'), updated_by)
 WHERE id = sqlc.arg('id');
 
 -- name: DeactivateUser :exec
-UPDATE user SET is_active = 0 WHERE id = ?;
+UPDATE user SET is_active = 0, updated_by = ? WHERE id = ?;
 
 -- name: GetUserSelf :one
 SELECT id, username, COALESCE(email,'') AS email,

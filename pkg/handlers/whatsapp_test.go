@@ -129,13 +129,15 @@ func expectBillDetail(mock sqlmock.Sqlmock, id uint64, userPhone *string, userNa
 		"merchant_id", "maintenance_cost", "note", "username", "client_id", "user_phone_number", "qr_code",
 		"invoice_uuid", "invoice_hash", "branch_id", "payment_method", "deliver_date",
 		"total_before_vat", "total_vat", "total", "discount_amount", "amount_paid", "sequence_number_str", "pos_id", "bill_request_id", "request_fingerprint", "request_fingerprint_version",
+		"created_by", "updated_by", "created_at", "updated_at",
 		"company_name", "vat_registration_number", "commercial_registration_number", "address_name", "store_name",
 		"credit_state", "credit_note", "credit_id",
 	}
 	sequenceString := "42"
+	createdAt := time.Date(2026, 5, 18, 10, 0, 0, 0, time.UTC)
 	rows := sqlmock.NewRows(columns).AddRow(
 		id,
-		time.Date(2026, 5, 18, 10, 0, 0, 0, time.UTC),
+		createdAt,
 		nil,
 		int32(1),
 		"0.00",
@@ -163,6 +165,10 @@ func expectBillDetail(mock sqlmock.Sqlmock, id uint64, userPhone *string, userNa
 		nil,
 		nil,
 		int64(1),
+		nil,
+		nil,
+		createdAt,
+		createdAt,
 		"Ifritah",
 		nil,
 		nil,
@@ -224,28 +230,33 @@ func TestUpdateSettingsTokenPreserveAndReplace(t *testing.T) {
 		body           string
 		expectGetToken bool
 		expectToken    string
+		wantAuditJSON  string
 	}{
 		{
-			name:        "omitted token leaves it untouched",
-			body:        `{"category":"integrations","settings":{"whatsapp_api_version":"v19.0"}}`,
-			expectToken: "",
+			name:          "omitted token leaves it untouched",
+			body:          `{"category":"integrations","settings":{"whatsapp_api_version":"v19.0"}}`,
+			expectToken:   "",
+			wantAuditJSON: `{"whatsapp_api_version":"v19.0"}`,
 		},
 		{
 			name:           "blank token preserves old token",
 			body:           `{"category":"integrations","settings":{"whatsapp_access_token":""}}`,
 			expectGetToken: true,
 			expectToken:    "old-token",
+			wantAuditJSON:  `{"masked_values_preserved":["whatsapp_access_token"]}`,
 		},
 		{
 			name:           "masked token preserves old token",
 			body:           `{"category":"integrations","settings":{"whatsapp_access_token":"********"}}`,
 			expectGetToken: true,
 			expectToken:    "old-token",
+			wantAuditJSON:  `{"masked_values_preserved":["whatsapp_access_token"]}`,
 		},
 		{
-			name:        "new token replaces old token",
-			body:        `{"category":"integrations","settings":{"whatsapp_access_token":"new-token"}}`,
-			expectToken: "new-token",
+			name:          "new token replaces old token",
+			body:          `{"category":"integrations","settings":{"whatsapp_access_token":"new-token"}}`,
+			expectToken:   "new-token",
+			wantAuditJSON: `{"masked_values_rotated":["whatsapp_access_token"]}`,
 		},
 	}
 
@@ -253,6 +264,7 @@ func TestUpdateSettingsTokenPreserveAndReplace(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h, mock, cleanup := newMockHandler(t)
 			defer cleanup()
+			mock.ExpectBegin()
 			if tt.expectGetToken {
 				mock.ExpectQuery(getSettingPattern).
 					WithArgs(whatsappAccessTokenKey).
@@ -263,6 +275,17 @@ func TestUpdateSettingsTokenPreserveAndReplace(t *testing.T) {
 			} else {
 				expectUpsertSetting(mock, whatsappAccessTokenKey, tt.expectToken)
 			}
+			noToken := noSecretArg{forbidden: []string{"old-token", "new-token"}}
+			mock.ExpectExec("INSERT INTO audit_logs").
+				WithArgs(
+					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+					"settings", "integrations", "update",
+					noToken, tt.wantAuditJSON, noToken,
+					noToken, sqlmock.AnyArg(), sqlmock.AnyArg(),
+				).
+				WillReturnResult(sqlmock.NewResult(1, 1))
+			mock.ExpectCommit()
 
 			w := runHandlerRequest(t, h.UpdateSettings, http.MethodPut, "/settings", tt.body, nil, true)
 			if w.Code != http.StatusOK {

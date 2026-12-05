@@ -65,12 +65,12 @@ func expectFullSupplierReport(mock sqlmock.Sqlmock, supplierID int64) {
 			"id", "company_id", "name", "address", "short_address", "phone_number",
 			"number", "vat_number", "commercial_registration", "is_deleted", "bank_account",
 			"created_at", "updated_at", "is_postpaid", "credit_limit", "payment_terms_days",
-			"preferred_payment_method", "email",
+			"preferred_payment_method", "email", "created_by", "updated_by",
 		}).AddRow(
 			supplierID, int32(1), "Supplier", nil, nil, nil,
 			nil, nil, nil, false, nil,
 			time.Now(), time.Now(), false, "0", int32(30),
-			int32(10), nil,
+			int32(10), nil, nil, nil,
 		))
 	mock.ExpectQuery("FROM purchase_bill pb").
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).

@@ -37,7 +37,8 @@ By default, the NATS probe sends a non-destructive `branch_id=0` / empty-OTP req
 ## Transactional ERP Audit Trail (#136)
 
 - Goose migration `00014_audit_logs.sql` creates the append-only per-tenant `audit_logs` table.
-- `pkg/audit` writes sanitized audit records inside the mutating DB transaction (`*sql.Tx`) across sales bills, purchase bills, cash vouchers, stock adjustments, branch ZATCA configuration/onboarding, and user/role changes. Secrets (passwords, OTPs, tokens, private keys, CSID credentials, `Authorization` headers) are recursively stripped before JSON serialization.
+- Goose migration `00015_erp_actor_audit_columns.sql` adds missing `created_by`, `updated_by`, `created_at`, and `updated_at` actor/timestamp columns across core ERP tables (`bill`, `credit_note`, `purchase_bill`, `cash_voucher`, `product`, `client`, `supplier`, `store`, `branches`, `branch_zatca_config`, `company`, `orders`, `user`). All ERP writes populate `created_by`/`updated_by` from the authenticated JWT actor, and entity detail GET responses expose `created_by`, `updated_by`, `created_by_name`, `updated_by_name`, `created_at`, and `updated_at`.
+- `pkg/audit` writes sanitized audit records inside the mutating DB transaction (`*sql.Tx`) across sales bills, purchase bills, cash vouchers, stock adjustments, products, clients, suppliers, branches, stores, company profile, settings, orders, branch ZATCA configuration/onboarding, and user/role changes. Secrets (passwords, OTPs, tokens, private keys, CSID credentials, `Authorization` headers) are recursively stripped before JSON serialization.
 - `GET /api/v2/audit-logs` exposes read-only, admin-only history with `entity_type`, `entity_id`, `actor_user_id`, `action`, `branch_id`, `from`, `to`, `trace_id`, `limit` (default 50, max 200), and `before_id` cursor pagination.
 
 ## Backend PR order

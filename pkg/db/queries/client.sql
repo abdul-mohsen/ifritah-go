@@ -17,11 +17,11 @@ LIMIT ?;
 -- name: GetClientByID :one
 SELECT * FROM client WHERE id = ? and is_deleted = FALSE LIMIT 1;
 
--- name: CreateClient :exec
-INSERT INTO client (name, company_name, email, phone, address, vat_number, number, bank_account, preferred_payment_method, credit_limit, payment_terms_days, short_address, commercial_registration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+-- name: CreateClient :execresult
+INSERT INTO client (name, company_name, email, phone, address, vat_number, number, bank_account, preferred_payment_method, credit_limit, payment_terms_days, short_address, commercial_registration, created_by, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
--- name: UpdateClient :exec
-UPDATE client set name = ?, company_name=?, email=?, phone=?, address=?, vat_number=?, number=?, bank_account=?, preferred_payment_method=?, credit_limit=?, payment_terms_days=?, short_address=?, commercial_registration=? WHERE id = ?;
+-- name: UpdateClient :execresult
+UPDATE client set name = ?, company_name=?, email=?, phone=?, address=?, vat_number=?, number=?, bank_account=?, preferred_payment_method=?, credit_limit=?, payment_terms_days=?, short_address=?, commercial_registration=?, updated_by=? WHERE id = ? AND is_deleted = FALSE;
 
--- name: DeleteClient :exec
-update client set is_deleted = TRUE where id = ?;
+-- name: DeleteClient :execresult
+update client set is_deleted = TRUE, updated_by = ? where id = ? and is_deleted = FALSE;

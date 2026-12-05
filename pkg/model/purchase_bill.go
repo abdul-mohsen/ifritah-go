@@ -24,6 +24,12 @@ type PurchaseBill struct {
 	Total                  string                   `json:"total"`
 	Attachments            []string                 `json:"attachments" binding:"required"`
 	PDFLink                *string                  `json:"pdf_link"`
+	CreatedBy              *int32                   `json:"created_by"`
+	UpdatedBy              *int32                   `json:"updated_by"`
+	CreatedByName          string                   `json:"created_by_name,omitempty"`
+	UpdatedByName          string                   `json:"updated_by_name,omitempty"`
+	CreatedAt              time.Time                `json:"created_at"`
+	UpdatedAt              time.Time                `json:"updated_at"`
 }
 type AddPurchaseBillRequest struct {
 	StoreId                int32                 `json:"store_id" binding:"required"`

@@ -285,7 +285,8 @@ ORDER BY month ASC;
 -- Mark a purchase bill as received (goods confirmed delivered).
 UPDATE purchase_bill
 SET received_at = NOW(),
-    received_by = sqlc.arg('received_by')
+    received_by = sqlc.arg('received_by'),
+    updated_by = sqlc.narg('updated_by')
 WHERE id = sqlc.arg('id')
   AND merchant_id = sqlc.arg('merchant_id');
 
@@ -293,7 +294,9 @@ WHERE id = sqlc.arg('id')
 -- Clear receipt status from a purchase bill.
 UPDATE purchase_bill
 SET received_at = NULL,
-    received_by = NULL
+    received_by = NULL,
+    updated_by = sqlc.narg('updated_by')
 WHERE id = sqlc.arg('id')
-  AND merchant_id = sqlc.arg('merchant_id');
+  AND merchant_id = sqlc.arg('merchant_id')
+  AND received_at IS NOT NULL;
 

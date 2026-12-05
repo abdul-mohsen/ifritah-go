@@ -162,24 +162,37 @@ func (h *handler) GetBranch(c *gin.Context) {
 		return
 	}
 
+	type storeItem struct {
+		ID   int    `json:"id"`
+		Name string `json:"name"`
+	}
 	var b struct {
-		ID        int    `json:"id"`
-		Name      string `json:"name"`
-		Address   string `json:"address"`
-		City      string `json:"city"`
-		Phone     string `json:"phone"`
-		CompanyID *int   `json:"company_id"`
-		ManagerID *int   `json:"manager_id"`
-		IsActive  bool   `json:"is_active"`
-		CreatedAt string `json:"created_at"`
+		ID            int         `json:"id"`
+		Name          string      `json:"name"`
+		Address       string      `json:"address"`
+		City          string      `json:"city"`
+		Phone         string      `json:"phone"`
+		CompanyID     *int        `json:"company_id"`
+		ManagerID     *int        `json:"manager_id"`
+		IsActive      bool        `json:"is_active"`
+		CreatedBy     *int32      `json:"created_by"`
+		UpdatedBy     *int32      `json:"updated_by"`
+		CreatedByName string      `json:"created_by_name,omitempty"`
+		UpdatedByName string      `json:"updated_by_name,omitempty"`
+		CreatedAt     string      `json:"created_at"`
+		UpdatedAt     string      `json:"updated_at"`
+		Stores        []storeItem `json:"stores"`
+		StoreCount    int         `json:"store_count"`
 	}
 
 	err = h.DB.QueryRow(`
 		SELECT id, name, COALESCE(address,''), COALESCE(city,''),
-		       COALESCE(phone,''), company_id, manager_id, is_active, created_at
+		       COALESCE(phone,''), company_id, manager_id, is_active,
+		       created_by, updated_by, created_at, updated_at
 		FROM branches WHERE id = ?
 	`, id).Scan(&b.ID, &b.Name, &b.Address, &b.City, &b.Phone,
-		&b.CompanyID, &b.ManagerID, &b.IsActive, &b.CreatedAt)
+		&b.CompanyID, &b.ManagerID, &b.IsActive,
+		&b.CreatedBy, &b.UpdatedBy, &b.CreatedAt, &b.UpdatedAt)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"detail": "branch not found"})
 		return
@@ -193,10 +206,6 @@ func (h *handler) GetBranch(c *gin.Context) {
 		log.Printf("ERROR GetBranch stores: %v", err)
 	}
 
-	type storeItem struct {
-		ID   int    `json:"id"`
-		Name string `json:"name"`
-	}
 	var stores []storeItem
 	if storeRows != nil {
 		defer storeRows.Close()
@@ -211,21 +220,11 @@ func (h *handler) GetBranch(c *gin.Context) {
 		stores = []storeItem{}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"detail": gin.H{
-			"id":          b.ID,
-			"name":        b.Name,
-			"address":     b.Address,
-			"city":        b.City,
-			"phone":       b.Phone,
-			"company_id":  b.CompanyID,
-			"manager_id":  b.ManagerID,
-			"is_active":   b.IsActive,
-			"created_at":  b.CreatedAt,
-			"stores":      stores,
-			"store_count": len(stores),
-		},
-	})
+	b.Stores = stores
+	b.StoreCount = len(stores)
+	b.CreatedByName, b.UpdatedByName = h.resolveActorNames(c.Request.Context(), b.CreatedBy, b.UpdatedBy)
+
+	c.JSON(http.StatusOK, gin.H{"detail": b})
 }
 
 // ── POST /api/v2/branch ────────────────────────────────────────────────────
@@ -253,13 +252,26 @@ func (h *handler) CreateBranch(c *gin.Context) {
 		isActive = *req.IsActive
 	}
 
-	result, err := h.DB.Exec(`
-		INSERT INTO branches (name, address, city, phone, company_id, manager_id, is_active)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, req.Name, req.Address, req.City, req.Phone, companyID, req.ManagerID, isActive)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	actor := actorNullInt32(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR CreateBranch begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to create branch"})
+		return
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO branches (name, address, city, phone, company_id, manager_id, is_active, created_by, updated_by)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, req.Name, req.Address, req.City, req.Phone, companyID, req.ManagerID, isActive, actor, actor)
 	if err != nil {
 		if IsDuplicate(err) {
 			c.JSON(http.StatusConflict, gin.H{"detail": "اسم الفرع موجود بالفعل"})
+			return
 		}
 		log.Printf("ERROR CreateBranch: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to create branch"})
@@ -267,6 +279,37 @@ func (h *handler) CreateBranch(c *gin.Context) {
 	}
 
 	id, _ := result.LastInsertId()
+	var branchIDPtr *uint64
+	if id > 0 {
+		bid := uint64(id)
+		branchIDPtr = &bid
+	}
+	if err := audit.Record(ctx, tx, audit.Entry{
+		BranchID:   branchIDPtr,
+		EntityType: "branch",
+		EntityID:   strconv.FormatInt(id, 10),
+		Action:     "create",
+		NewValues: map[string]any{
+			"name":       req.Name,
+			"address":    req.Address,
+			"city":       req.City,
+			"phone":      req.Phone,
+			"company_id": companyID,
+			"manager_id": req.ManagerID,
+			"is_active":  isActive,
+		},
+	}); err != nil {
+		log.Printf("ERROR CreateBranch audit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to create branch"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR CreateBranch commit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to create branch"})
+		return
+	}
+
 	c.JSON(http.StatusCreated, gin.H{
 		"detail": gin.H{
 			"id":        id,
@@ -310,14 +353,88 @@ func (h *handler) UpdateBranch(c *gin.Context) {
 		isActive = *req.IsActive
 	}
 
-	_, err = h.DB.Exec(`
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR UpdateBranch begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update branch"})
+		return
+	}
+	defer tx.Rollback()
+
+	var oldValues map[string]any
+	var (
+		oldName, oldAddress, oldCity, oldPhone string
+		oldCompanyID, oldManagerID             *int
+		oldIsActive                            bool
+	)
+	if scanErr := tx.QueryRowContext(ctx, `
+		SELECT name, COALESCE(address,''), COALESCE(city,''), COALESCE(phone,''),
+		       company_id, manager_id, is_active
+		FROM branches WHERE id = ?
+	`, id).Scan(&oldName, &oldAddress, &oldCity, &oldPhone, &oldCompanyID, &oldManagerID, &oldIsActive); scanErr == nil {
+		oldValues = map[string]any{
+			"name":       oldName,
+			"address":    oldAddress,
+			"city":       oldCity,
+			"phone":      oldPhone,
+			"company_id": oldCompanyID,
+			"manager_id": oldManagerID,
+			"is_active":  oldIsActive,
+		}
+	} else if scanErr != sql.ErrNoRows {
+		log.Printf("UpdateBranch read previous branch: %v", scanErr)
+	}
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE branches SET name=?, address=?, city=?, phone=?,
-		       company_id=?, manager_id=?, is_active=?
+		       company_id=?, manager_id=?, is_active=?, updated_by=?
 		WHERE id=?
 	`, req.Name, req.Address, req.City, req.Phone,
-		companyID, req.ManagerID, isActive, id)
+		companyID, req.ManagerID, isActive, actorNullInt32(ctx), id)
 	if err != nil {
 		log.Printf("ERROR UpdateBranch: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update branch"})
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("ERROR UpdateBranch rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update branch"})
+		return
+	}
+	if affected > 0 {
+		var branchIDPtr *uint64
+		if id > 0 {
+			bid := uint64(id)
+			branchIDPtr = &bid
+		}
+		if err := audit.Record(ctx, tx, audit.Entry{
+			BranchID:   branchIDPtr,
+			EntityType: "branch",
+			EntityID:   strconv.Itoa(id),
+			Action:     "update",
+			OldValues:  oldValues,
+			NewValues: map[string]any{
+				"name":       req.Name,
+				"address":    req.Address,
+				"city":       req.City,
+				"phone":      req.Phone,
+				"company_id": companyID,
+				"manager_id": req.ManagerID,
+				"is_active":  isActive,
+			},
+		}); err != nil {
+			log.Printf("ERROR UpdateBranch audit: %s", sanitizeForLog(err.Error()))
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update branch"})
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR UpdateBranch commit: %s", sanitizeForLog(err.Error()))
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to update branch"})
 		return
 	}
@@ -346,16 +463,54 @@ func (h *handler) DeleteBranch(c *gin.Context) {
 		return
 	}
 
-	res, err := h.DB.Exec("DELETE FROM branches WHERE id = ?", id)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("ERROR DeleteBranch begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete branch"})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, "DELETE FROM branches WHERE id = ?", id)
 	if err != nil {
 		log.Printf("ERROR DeleteBranch: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete branch"})
 		return
 	}
 
-	affected, _ := res.RowsAffected()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("ERROR DeleteBranch rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete branch"})
+		return
+	}
 	if affected == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"detail": "branch not found"})
+		return
+	}
+
+	var branchIDPtr *uint64
+	if id > 0 {
+		bid := uint64(id)
+		branchIDPtr = &bid
+	}
+	if err := audit.Record(ctx, tx, audit.Entry{
+		BranchID:   branchIDPtr,
+		EntityType: "branch",
+		EntityID:   strconv.Itoa(id),
+		Action:     "delete",
+	}); err != nil {
+		log.Printf("ERROR DeleteBranch audit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete branch"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("ERROR DeleteBranch commit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to delete branch"})
 		return
 	}
 
@@ -365,6 +520,12 @@ func (h *handler) DeleteBranch(c *gin.Context) {
 // ============================================================================
 // ZATCA Config (separate table: branch_zatca_config)
 // ============================================================================
+
+type branchZatcaConfigResponse struct {
+	db.GetZatcaBranchConfigRow
+	CreatedByName string `json:"created_by_name,omitempty"`
+	UpdatedByName string `json:"updated_by_name,omitempty"`
+}
 
 // ── GET /api/v2/branch/:id/zatca ────────────────────────────────────────────
 // Returns ZATCA configuration and registration status for a branch.
@@ -384,7 +545,12 @@ func (h *handler) GetBranchZatcaConfig(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, config)
+	createdByName, updatedByName := h.resolveActorNames(c.Request.Context(), config.CreatedBy, config.UpdatedBy)
+	c.JSON(http.StatusOK, branchZatcaConfigResponse{
+		GetZatcaBranchConfigRow: config,
+		CreatedByName:           createdByName,
+		UpdatedByName:           updatedByName,
+	})
 }
 
 // ── PUT /api/v2/branch/:id/zatca ────────────────────────────────────────────
@@ -465,6 +631,9 @@ func (h *handler) UpdateBranchZatcaConfig(c *gin.Context) {
 
 	// Upsert: INSERT or UPDATE user-editable fields only
 	// Credential fields (zatca_csr, zatca_private_key, etc.) are NOT touched here.
+	actor := actorUserIDPtr(ctx)
+	req.CreatedBy = actor
+	req.UpdatedBy = actor
 	if err := h.queries.WithTx(tx).UpdateZatcaBranchConfig(ctx, req); err != nil {
 		log.Printf("ERROR UpdateBranchZatcaConfig: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to save ZATCA config"})

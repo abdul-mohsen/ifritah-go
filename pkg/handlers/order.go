@@ -2,12 +2,16 @@ package handlers
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
 	"ifritah/web-service-gin/pkg/pagination"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,24 +109,31 @@ func (h *handler) GetOrder(c *gin.Context) {
 		items = []db.GetOrderItemsByOrderIDRow{}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"detail": gin.H{
-			"id":              o.ID,
-			"sequence_number": o.SequenceNumber,
-			"client_id":       o.ClientID,
-			"customer_name":   o.CustomerName,
-			"store_id":        o.StoreID,
-			"status":          string(o.Status),
-			"total":           o.Total.StringFixed(2),
-			"note":            o.Note,
-			"created_by":      o.CreatedBy,
-			"created_at":      o.CreatedAt,
-			"updated_at":      o.UpdatedAt,
-			"client_name":     o.ClientName,
-			"store_name":      o.StoreName,
-			"items":           items,
-		},
-	})
+	createdByName, updatedByName := h.resolveActorNames(ctx, int32PtrFromInt32(o.CreatedBy), o.UpdatedBy)
+	detail := gin.H{
+		"id":              o.ID,
+		"sequence_number": o.SequenceNumber,
+		"client_id":       o.ClientID,
+		"customer_name":   o.CustomerName,
+		"store_id":        o.StoreID,
+		"status":          string(o.Status),
+		"total":           o.Total.StringFixed(2),
+		"note":            o.Note,
+		"created_by":      o.CreatedBy,
+		"updated_by":      o.UpdatedBy,
+		"created_at":      o.CreatedAt,
+		"updated_at":      o.UpdatedAt,
+		"client_name":     o.ClientName,
+		"store_name":      o.StoreName,
+		"items":           items,
+	}
+	if createdByName != "" {
+		detail["created_by_name"] = createdByName
+	}
+	if updatedByName != "" {
+		detail["updated_by_name"] = updatedByName
+	}
+	c.JSON(http.StatusOK, gin.H{"detail": detail})
 }
 
 // CreateOrder inserts a new order with optional line items (POST /api/v2/order).
@@ -140,7 +151,8 @@ func (h *handler) CreateOrder(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
 	if req.ClientID != nil {
 		count, _ := h.queries.CountClientForOrder(ctx, *req.ClientID)
@@ -178,7 +190,7 @@ func (h *handler) CreateOrder(c *gin.Context) {
 
 	total := computeOrderTotal(req.Items)
 
-	tx, err := h.DB.Begin()
+	tx, err := h.DB.BeginTx(ctx, nil)
 	if err != nil {
 		log.Printf("CreateOrder: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "internal error"})
@@ -187,6 +199,7 @@ func (h *handler) CreateOrder(c *gin.Context) {
 	defer tx.Rollback()
 	qtx := h.queries.WithTx(tx)
 
+	createdBy := int32(session.id)
 	res, err := qtx.CreateOrder(ctx, db.CreateOrderParams{
 		SequenceNumber: req.SequenceNumber,
 		ClientID:       req.ClientID,
@@ -195,7 +208,8 @@ func (h *handler) CreateOrder(c *gin.Context) {
 		Status:         status,
 		Total:          total,
 		Note:           optionalString(req.Note),
-		CreatedBy:      int32(session.id),
+		CreatedBy:      createdBy,
+		UpdatedBy:      actorUserIDPtrOrFallback(ctx, createdBy),
 	})
 	if err != nil {
 		log.Printf("CreateOrder: %v", err)
@@ -207,6 +221,31 @@ func (h *handler) CreateOrder(c *gin.Context) {
 	if err := insertOrderItems(ctx, qtx, uint32(orderID), req.Items); err != nil {
 		log.Printf("CreateOrder: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "فشل إضافة عنصر الطلب"})
+		return
+	}
+
+	var storeIDPtr *uint64
+	if req.StoreID != nil {
+		storeIDPtr = uint64FromInt32Ptr(*req.StoreID)
+	}
+	if err := audit.Record(ctx, tx, audit.Entry{
+		StoreID:    storeIDPtr,
+		EntityType: "order",
+		EntityID:   strconv.FormatInt(orderID, 10),
+		Action:     "create",
+		NewValues: map[string]any{
+			"sequence_number": req.SequenceNumber,
+			"client_id":       req.ClientID,
+			"customer_name":   req.CustomerName,
+			"store_id":        req.StoreID,
+			"status":          string(status),
+			"total":           total.StringFixed(2),
+			"note":            req.Note,
+			"item_count":      len(req.Items),
+		},
+	}); err != nil {
+		log.Printf("CreateOrder audit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "internal error"})
 		return
 	}
 
@@ -240,7 +279,8 @@ func (h *handler) UpdateOrder(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
 	if _, err := h.queries.GetOrderForCompany(ctx, db.GetOrderForCompanyParams{
 		ID: id, CompanyID: int32(companyID),
@@ -283,7 +323,7 @@ func (h *handler) UpdateOrder(c *gin.Context) {
 
 	total := computeOrderTotal(req.Items)
 
-	tx, err := h.DB.Begin()
+	tx, err := h.DB.BeginTx(ctx, nil)
 	if err != nil {
 		log.Printf("UpdateOrder: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "internal error"})
@@ -291,6 +331,21 @@ func (h *handler) UpdateOrder(c *gin.Context) {
 	}
 	defer tx.Rollback()
 	qtx := h.queries.WithTx(tx)
+
+	var oldValues map[string]any
+	if prev, prevErr := qtx.GetOrderByID(ctx, id); prevErr == nil {
+		oldValues = map[string]any{
+			"sequence_number": prev.SequenceNumber,
+			"client_id":       prev.ClientID,
+			"customer_name":   prev.CustomerName,
+			"store_id":        prev.StoreID,
+			"status":          string(prev.Status),
+			"total":           prev.Total.StringFixed(2),
+			"note":            prev.Note,
+		}
+	} else if !errors.Is(prevErr, sql.ErrNoRows) {
+		log.Printf("UpdateOrder read previous order: %v", prevErr)
+	}
 
 	if err := qtx.UpdateOrder(ctx, db.UpdateOrderParams{
 		SequenceNumber: req.SequenceNumber,
@@ -300,6 +355,7 @@ func (h *handler) UpdateOrder(c *gin.Context) {
 		Status:         status,
 		Total:          total,
 		Note:           optionalString(req.Note),
+		UpdatedBy:      actorUserIDPtr(ctx),
 		ID:             id,
 	}); err != nil {
 		log.Printf("UpdateOrder: %v", err)
@@ -316,6 +372,32 @@ func (h *handler) UpdateOrder(c *gin.Context) {
 	if err := insertOrderItems(ctx, qtx, id, req.Items); err != nil {
 		log.Printf("UpdateOrder: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "فشل تحديث عناصر الطلب"})
+		return
+	}
+
+	var storeIDPtr *uint64
+	if req.StoreID != nil {
+		storeIDPtr = uint64FromInt32Ptr(*req.StoreID)
+	}
+	if err := audit.Record(ctx, tx, audit.Entry{
+		StoreID:    storeIDPtr,
+		EntityType: "order",
+		EntityID:   strconv.FormatUint(uint64(id), 10),
+		Action:     "update",
+		OldValues:  oldValues,
+		NewValues: map[string]any{
+			"sequence_number": req.SequenceNumber,
+			"client_id":       req.ClientID,
+			"customer_name":   req.CustomerName,
+			"store_id":        req.StoreID,
+			"status":          string(status),
+			"total":           total.StringFixed(2),
+			"note":            req.Note,
+			"item_count":      len(req.Items),
+		},
+	}); err != nil {
+		log.Printf("UpdateOrder audit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "internal error"})
 		return
 	}
 
@@ -336,7 +418,8 @@ func (h *handler) DeleteOrder(c *gin.Context) {
 		return
 	}
 	companyID := h.getUserCompany(c)
-	ctx := c.Request.Context()
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
 	if _, err := h.queries.GetOrderForCompany(ctx, db.GetOrderForCompanyParams{
 		ID: id, CompanyID: int32(companyID),
@@ -345,14 +428,45 @@ func (h *handler) DeleteOrder(c *gin.Context) {
 		return
 	}
 
-	res, err := h.queries.DeleteOrderByID(ctx, id)
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("DeleteOrder begin tx: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "فشل حذف الطلب"})
+		return
+	}
+	defer tx.Rollback()
+	qtx := h.queries.WithTx(tx)
+
+	res, err := qtx.DeleteOrderByID(ctx, id)
 	if err != nil {
 		log.Printf("DeleteOrder: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "فشل حذف الطلب"})
 		return
 	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("DeleteOrder rows affected: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "فشل حذف الطلب"})
+		return
+	}
+	if affected == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"detail": "الطلب غير موجود"})
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "order",
+		EntityID:   strconv.FormatUint(uint64(id), 10),
+		Action:     "delete",
+	}); err != nil {
+		log.Printf("DeleteOrder audit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "فشل حذف الطلب"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("DeleteOrder commit: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "فشل حذف الطلب"})
 		return
 	}
 

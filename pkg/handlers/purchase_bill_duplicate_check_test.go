@@ -155,7 +155,7 @@ func TestAddPurchaseBillDuplicateConflictStillReturnsConflict(t *testing.T) {
 		WithArgs("pb_pdf_required").
 		WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow("disabled"))
 	mock.ExpectExec("insert into purchase_bill").
-		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), int32(7), int32(7)).
 		WillReturnError(&mysql.MySQLError{Number: 1062, Message: "Duplicate entry"})
 	mock.ExpectRollback()
 

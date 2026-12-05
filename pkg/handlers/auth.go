@@ -521,8 +521,9 @@ func (h *handler) ResetPassword(c *gin.Context) {
 
 	// Update password
 	if _, err := h.queries.UpdateUserPassword(c.Request.Context(), db.UpdateUserPasswordParams{
-		Password: string(hash),
-		ID:       userID,
+		Password:  string(hash),
+		UpdatedBy: &userID,
+		ID:        userID,
 	}); err != nil {
 		log.Printf("ResetPassword: update password: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdatePassword})

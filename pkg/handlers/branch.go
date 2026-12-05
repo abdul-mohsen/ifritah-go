@@ -714,6 +714,8 @@ func (h *handler) OnboardBranchZatca(c *gin.Context) {
 		return
 	}
 
+	// zatca-daemon is the sole writer of onboard_state/last_error (it persists
+	// onboard_state='csr', last_error=NULL synchronously before replying accepted:true).
 	// Never record the OTP anywhere in audit_logs — record only the accepted onboarding request metadata.
 	if h.DB != nil {
 		if err := audit.Record(ctx, h.DB, audit.Entry{
@@ -726,9 +728,16 @@ func (h *handler) OnboardBranchZatca(c *gin.Context) {
 				"status":    "accepted",
 			},
 		}); err != nil {
-			log.Printf("OnboardBranchZatca audit failed after daemon accepted onboarding: %v", err)
+			log.Printf("OnboardBranchZatca audit failed after daemon accepted onboarding: %s", sanitizeForLog(err.Error()))
 		}
 	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"detail":        "onboarding accepted",
+		"processing":    true,
+		"zatca_status":  ZatcaStatusNotActive,
+		"onboard_state": "csr",
+	})
 }
 
 // writeOnboardError answers a failed onboarding request. A refusal is 422 with the daemon's reason, and an unavailable,

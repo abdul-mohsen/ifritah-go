@@ -675,11 +675,13 @@ func TestDetailEndpointsExposeActorMetadata(t *testing.T) {
 				"orgID", "orgUnit", "orgName", "csrCountry", "csrLoc", "bizCat",
 				"vat", "crn", "street", "building", "district", "postal",
 				"csrLen", "prodLen", "zatca_registered_at", "zatca_status", "zatca_onboarded_at",
+				"onboard_state", "last_error",
 				"name", "created_by", "updated_by", "created_at", "updated_at",
 			}).AddRow(
 				"300000000000003", "Riyadh", "Acme", "SA", "Riyadh", "Supply activities",
 				"300000000000003", "1010101010", "King Rd", "1", "Olaya", "12345",
 				int32(0), int32(0), nil, int8(3), nil,
+				"not_started", "",
 				"Branch 7", int32(1), int32(2), now, now,
 			))
 		mock.ExpectQuery(`SELECT id, username FROM user WHERE id IN \(\?,\?\)`).

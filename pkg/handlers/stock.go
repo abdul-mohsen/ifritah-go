@@ -71,7 +71,11 @@ func insertStockMovement(tx *db.Queries, c *gin.Context, productID uint64, store
 // ── Helper: Update product quantity (within a transaction) ──────────────────
 
 func updateProductQuantity(tx *db.Queries, c *gin.Context, productID uint64, delta decimal.Decimal) error {
-	args := db.UpdateProductQuantityParams{ID: productID, Quantity: delta}
+	args := db.UpdateProductQuantityParams{
+		ID:        productID,
+		Quantity:  delta,
+		UpdatedBy: actorUserIDPtr(c.Request.Context()),
+	}
 	err := tx.UpdateProductQuantity(c.Request.Context(), args)
 	return err
 }

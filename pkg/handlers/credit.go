@@ -12,8 +12,12 @@ package handlers
 // ============================================================================
 
 import (
+	"context"
 	"database/sql"
+	"ifritah/web-service-gin/pkg/audit"
+	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
+	"ifritah/web-service-gin/pkg/observability"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +27,7 @@ import (
 	"github.com/abdul-mohsen/go-arabic-pdf-lib/pkg/models"
 	"github.com/abdul-mohsen/go-arabic-pdf-lib/pkg/pdf"
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type BillCredit struct {
@@ -30,10 +35,29 @@ type BillCredit struct {
 	Note   string `json:"note" binding:"required"`
 }
 
+// recordCreditNoteAudit appends a transactional audit entry for a persisted credit_note.
+// Ready for use once CreditBill moves to the outbox contract (B6).
+func recordCreditNoteAudit(ctx context.Context, execer db.DBTX, creditNoteID, billID uint64, note string) error {
+	return audit.Record(ctx, execer, audit.Entry{
+		EntityType: "credit_note",
+		EntityID:   strconv.FormatUint(creditNoteID, 10),
+		Action:     "create",
+		NewValues: map[string]any{
+			"bill_id": billID,
+			"note":    note,
+			"state":   1,
+		},
+		Reason: note,
+	})
+}
+
 // CreditBill is disabled until ZATCA submission of credit notes uses the outbox contract (B6). The old flow
 // sent credit notes with the legacy envelope, which the clean daemon rejects, so the request is refused
 // before anything is written.
 func (h *handler) CreditBill(c *gin.Context) {
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	observability.EnrichSpan(ctx, attribute.String("erp.doc_type", "credit_note"))
 	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{
 		"message": "credit notes are unavailable until their ZATCA submission moves to the outbox (B6)",
 	})

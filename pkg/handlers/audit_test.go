@@ -581,8 +581,8 @@ func TestDeletePurchaseBillDetailAuditsStateTransition(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"state"}).AddRow(3))
 	mock.ExpectQuery(`SELECT COALESCE\(value, 'disable'\)`).
 		WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow("disable"))
-	mock.ExpectExec(`UPDATE purchase_bill SET state = -1 WHERE id = \?`).
-		WithArgs(uint64(88)).
+	mock.ExpectExec(`UPDATE purchase_bill SET state = -1, updated_by = \? WHERE id = \?`).
+		WithArgs(int32(1), uint64(88)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO audit_logs").
 		WithArgs(
@@ -688,11 +688,13 @@ func TestUpdateUserEmptyEmailPhoneDoNotFalselyChangeAuditDiff(t *testing.T) {
 	}
 	defer sqlDB.Close()
 
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	mock.ExpectQuery(`FROM user WHERE id = \?`).
 		WithArgs(int32(55)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "username", "full_name", "email", "phone", "role", "is_active", "company_id", "last_login",
-		}).AddRow(int32(55), "cashier1", "Old Name", "old@example.com", "0500000000", "employee", true, int32(1), ""))
+			"created_by", "updated_by", "created_at", "updated_at",
+		}).AddRow(int32(55), "cashier1", "Old Name", "old@example.com", "0500000000", "employee", true, int32(1), "", nil, nil, now, now))
 	mock.ExpectBegin()
 	mock.ExpectExec(`UPDATE user SET`).
 		WillReturnResult(sqlmock.NewResult(0, 1))

@@ -23,19 +23,20 @@ ORDER BY p.id DESC
 LIMIT ?;
 
 -- name: AddProduct :execresult
-INSERT INTO product (article_id, quantity, price, cost_price ,shelf_number, store_id, name) VALUES (?,?,?,?,?,?,?)
+INSERT INTO product (article_id, quantity, price, cost_price ,shelf_number, store_id, name, created_by, updated_by) VALUES (?,?,?,?,?,?,?,?,?)
 ON Duplicate key update
 price = values(price),
 cost_price = values(cost_price),
 shelf_number = Values(shelf_number),
 is_deleted = FALSE,
-quantity = quantity + VALUES(quantity);
+quantity = quantity + VALUES(quantity),
+updated_by = VALUES(updated_by);
 
--- name: UpdateProduct :exec
-update product  set price = ?, cost_price = ?, shelf_number = ?, quantity = ? where id = ?;
+-- name: UpdateProduct :execresult
+update product  set price = ?, cost_price = ?, shelf_number = ?, quantity = ?, updated_by = ? where id = ? and is_deleted = FALSE;
 
--- name: DeleteProduct :exec
-update product set is_deleted = TRUE where id = ?;
+-- name: DeleteProduct :execresult
+update product set is_deleted = TRUE, updated_by = ? where id = ? and is_deleted = FALSE;
 
 -- name: SearchProduct :many
 SELECT p.*

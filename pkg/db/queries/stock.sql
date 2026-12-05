@@ -71,7 +71,8 @@ FOR UPDATE;
 
 -- name: UpdateProductQuantity :exec
 UPDATE product
-SET quantity = quantity + ?
+SET quantity = quantity + ?,
+    updated_by = COALESCE(?, updated_by)
 WHERE id = ?;
 
 

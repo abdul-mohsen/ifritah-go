@@ -18,13 +18,13 @@ const createCashVoucherQuery = `INSERT INTO cash_voucher (
   state, reference_type, reference_id,
   recipient_type, recipient_id, recipient_name,
   description, note, bank_name, bank_account, transaction_reference,
-  store_id, merchant_id, branch_id, created_by, approved_by
+  store_id, merchant_id, branch_id, created_by, approved_by, updated_by
 ) VALUES (
   ?, ?, ?, ?, ?,
   0, ?, ?,
   ?, ?, ?,
   ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?
+  ?, ?, ?, ?, ?, ?
 )`
 
 // TestCreateCashVoucherStartsUnapproved is a regression test for a bug where
@@ -69,6 +69,7 @@ func TestCreateCashVoucherStartsUnapproved(t *testing.T) {
 			sqlmock.AnyArg(), // branch_id
 			sqlmock.AnyArg(), // created_by
 			nil,              // approved_by: must be NULL — voucher isn't approved yet
+			int32(7),         // updated_by: actor user ID
 		).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 

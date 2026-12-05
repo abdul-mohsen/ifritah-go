@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"database/sql"
+	"errors"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
 	"ifritah/web-service-gin/pkg/pagination"
@@ -12,6 +14,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 )
+
+type supplierDetailResponse struct {
+	db.Supplier
+	CreatedByName string `json:"created_by_name,omitempty"`
+	UpdatedByName string `json:"updated_by_name,omitempty"`
+}
 
 type SupplierRequest struct {
 	Name                   *string          `json:"name"`
@@ -119,7 +127,30 @@ func (h *handler) GetSupplier(c *gin.Context) {
 		c.AbortWithError(http.StatusBadRequest, err)
 		return
 	}
-	c.IndentedJSON(http.StatusOK, supplier)
+	createdByName, updatedByName := h.resolveActorNames(c.Request.Context(), supplier.CreatedBy, supplier.UpdatedBy)
+	c.IndentedJSON(http.StatusOK, supplierDetailResponse{
+		Supplier:      supplier,
+		CreatedByName: createdByName,
+		UpdatedByName: updatedByName,
+	})
+}
+
+func supplierAuditValues(name, address, phoneNumber, number, vatNumber, bankAccount *string, isPostpaid bool, creditLimit decimal.Decimal, paymentTermsDays, preferredPaymentMethod int32, commercialRegistration, shortAddress, email *string) map[string]any {
+	return map[string]any{
+		"name":                     name,
+		"address":                  address,
+		"phone_number":             phoneNumber,
+		"number":                   number,
+		"vat_number":               vatNumber,
+		"bank_account":             bankAccount,
+		"is_postpaid":              isPostpaid,
+		"credit_limit":             creditLimit.StringFixed(2),
+		"payment_terms_days":       paymentTermsDays,
+		"preferred_payment_method": preferredPaymentMethod,
+		"commercial_registration":  commercialRegistration,
+		"short_address":            shortAddress,
+		"email":                    email,
+	}
 }
 
 func (h *handler) AddSupplier(c *gin.Context) {
@@ -141,6 +172,18 @@ func (h *handler) AddSupplier(c *gin.Context) {
 		request.CreditLimit = &decimal.Zero
 	}
 
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	actor := actorUserIDPtrOrFallback(ctx, int32(userSession.id))
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	defer tx.Rollback()
+	qtx := h.queries.WithTx(tx)
+
 	args :=
 		db.AddSupplierParams{
 			CompanyID:              int32(companyID),
@@ -157,9 +200,11 @@ func (h *handler) AddSupplier(c *gin.Context) {
 			PreferredPaymentMethod: request.PreferredPaymentMethod,
 			ShortAddress:           request.ShortAddress,
 			Email:                  request.Email,
+			CreatedBy:              actor,
+			UpdatedBy:              actor,
 		}
 
-	res, err := h.queries.AddSupplier(c.Request.Context(), args)
+	res, err := qtx.AddSupplier(ctx, args)
 	if err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return
@@ -168,6 +213,27 @@ func (h *handler) AddSupplier(c *gin.Context) {
 	supplierID, err := res.LastInsertId()
 
 	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "supplier",
+		EntityID:   strconv.FormatInt(supplierID, 10),
+		Action:     "create",
+		NewValues: supplierAuditValues(
+			request.Name, request.Address, request.PhoneNumber, request.Number,
+			request.VatNumber, request.BankAccount, request.IsPostPaid, *request.CreditLimit,
+			request.PaymentTermsDays, request.PreferredPaymentMethod, request.CommercialRegistration,
+			request.ShortAddress, request.Email,
+		),
+	}); err != nil {
+		log.Printf("AddSupplier audit: %s", sanitizeForLog(err.Error()))
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
@@ -196,8 +262,32 @@ func (h *handler) EditSupplier(c *gin.Context) {
 		return
 	}
 
-	if request.CreditLimit != nil {
+	if request.CreditLimit == nil {
 		request.CreditLimit = &decimal.Zero
+	}
+
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	actor := actorUserIDPtrOrFallback(ctx, int32(userSession.id))
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	defer tx.Rollback()
+	qtx := h.queries.WithTx(tx)
+
+	var oldValues map[string]any
+	if prev, prevErr := qtx.GetSupplier(ctx, res); prevErr == nil {
+		oldValues = supplierAuditValues(
+			prev.Name, prev.Address, prev.PhoneNumber, prev.Number,
+			prev.VatNumber, prev.BankAccount, prev.IsPostpaid, prev.CreditLimit,
+			prev.PaymentTermsDays, prev.PreferredPaymentMethod, prev.CommercialRegistration,
+			prev.ShortAddress, prev.Email,
+		)
+	} else if !errors.Is(prevErr, sql.ErrNoRows) {
+		log.Printf("EditSupplier read previous supplier: %s", sanitizeForLog(prevErr.Error()))
 	}
 
 	row := db.UpdateSupplierParams{
@@ -215,9 +305,39 @@ func (h *handler) EditSupplier(c *gin.Context) {
 		ID:                     res,
 		ShortAddress:           request.ShortAddress,
 		Email:                  request.Email,
+		UpdatedBy:              actor,
 	}
 
-	if err := h.queries.UpdateSupplier(c.Request.Context(), row); err != nil {
+	execRes, err := qtx.UpdateSupplier(ctx, row)
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	affected, err := execRes.RowsAffected()
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	if affected > 0 {
+		if err := audit.Record(ctx, tx, audit.Entry{
+			EntityType: "supplier",
+			EntityID:   strconv.FormatInt(res, 10),
+			Action:     "update",
+			OldValues:  oldValues,
+			NewValues: supplierAuditValues(
+				request.Name, request.Address, request.PhoneNumber, request.Number,
+				request.VatNumber, request.BankAccount, request.IsPostPaid, *request.CreditLimit,
+				request.PaymentTermsDays, request.PreferredPaymentMethod, request.CommercialRegistration,
+				request.ShortAddress, request.Email,
+			),
+		}); err != nil {
+			log.Printf("EditSupplier audit: %s", sanitizeForLog(err.Error()))
+			c.AbortWithError(http.StatusInternalServerError, err)
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
@@ -227,17 +347,61 @@ func (h *handler) EditSupplier(c *gin.Context) {
 
 func (h *handler) DeleteSupplier(c *gin.Context) {
 
+	supplierID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || supplierID <= 0 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"detail": "invalid supplier ID"})
+		return
+	}
+
 	userSession := GetSessionInfo(c)
 
 	var companyId int
 	if err := h.DB.QueryRow("SELECT company_id FROM user where id = ?;", userSession.id).Scan(&companyId); err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
 
-	id := c.Param("id")
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
 
-	if _, err := h.DB.Exec(
-		"UPDATE supplier SET is_deleted=TRUE where company_id=? and id=?;", companyId, id); err != nil {
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		"UPDATE supplier SET is_deleted=TRUE, updated_by=? WHERE company_id=? AND id=? AND is_deleted=FALSE;",
+		actorNullInt32(ctx), companyId, supplierID,
+	)
+	if err != nil {
+		log.Printf("DeleteSupplier exec: %s", sanitizeForLog(err.Error()))
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("DeleteSupplier rows affected: %s", sanitizeForLog(err.Error()))
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	if affected > 0 {
+		if err := audit.Record(ctx, tx, audit.Entry{
+			EntityType: "supplier",
+			EntityID:   strconv.FormatInt(supplierID, 10),
+			Action:     "delete",
+			OldValues:  map[string]any{"is_deleted": false},
+			NewValues:  map[string]any{"is_deleted": true},
+		}); err != nil {
+			log.Printf("DeleteSupplier audit: %s", sanitizeForLog(err.Error()))
+			c.AbortWithError(http.StatusInternalServerError, err)
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
 

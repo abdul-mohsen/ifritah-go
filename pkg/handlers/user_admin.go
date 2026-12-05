@@ -15,6 +15,7 @@ package handlers
 
 import (
 	"database/sql"
+	"errors"
 	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
@@ -22,6 +23,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -36,15 +38,21 @@ var allowedRoles = map[string]bool{
 }
 
 type userResponse struct {
-	ID        int64   `json:"id"`
-	Username  string  `json:"username"`
-	FullName  string  `json:"full_name"`
-	Email     string  `json:"email"`
-	Phone     string  `json:"phone"`
-	Role      string  `json:"role"`
-	IsActive  bool    `json:"is_active"`
-	CompanyID *int64  `json:"company_id"`
-	LastLogin *string `json:"last_login"`
+	ID            int64     `json:"id"`
+	Username      string    `json:"username"`
+	FullName      string    `json:"full_name"`
+	Email         string    `json:"email"`
+	Phone         string    `json:"phone"`
+	Role          string    `json:"role"`
+	IsActive      bool      `json:"is_active"`
+	CompanyID     *int64    `json:"company_id"`
+	LastLogin     *string   `json:"last_login"`
+	CreatedBy     *int32    `json:"created_by"`
+	UpdatedBy     *int32    `json:"updated_by"`
+	CreatedByName string    `json:"created_by_name,omitempty"`
+	UpdatedByName string    `json:"updated_by_name,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // fromListRow / fromAdminRow convert sqlc-generated row types to userResponse.
@@ -58,11 +66,21 @@ func fromListRow(r db.ListUsersRow) userResponse {
 	if b, ok := r.LastLogin.([]byte); ok {
 		ll = string(b)
 	}
-	return buildUserResponse(int64(r.ID), r.Username, r.FullName, r.Email, r.Phone, string(r.Role), r.IsActive, r.CompanyID, ll)
+	u := buildUserResponse(int64(r.ID), r.Username, r.FullName, r.Email, r.Phone, string(r.Role), r.IsActive, r.CompanyID, ll)
+	u.CreatedBy = r.CreatedBy
+	u.UpdatedBy = r.UpdatedBy
+	u.CreatedAt = r.CreatedAt
+	u.UpdatedAt = r.UpdatedAt
+	return u
 }
 
 func fromAdminRow(r db.GetUserAdminRow) userResponse {
-	return buildUserResponse(int64(r.ID), r.Username, r.FullName, r.Email, r.Phone, string(r.Role), r.IsActive, r.CompanyID, r.LastLogin)
+	u := buildUserResponse(int64(r.ID), r.Username, r.FullName, r.Email, r.Phone, string(r.Role), r.IsActive, r.CompanyID, r.LastLogin)
+	u.CreatedBy = r.CreatedBy
+	u.UpdatedBy = r.UpdatedBy
+	u.CreatedAt = r.CreatedAt
+	u.UpdatedAt = r.UpdatedAt
+	return u
 }
 
 func buildUserResponse(id int64, username, fullName, email, phone, role string, isActive bool, companyID *int32, lastLogin string) userResponse {
@@ -169,7 +187,9 @@ func (h *handler) GetUserByID(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrFetchUser})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": fromAdminRow(row)})
+	u := fromAdminRow(row)
+	u.CreatedByName, u.UpdatedByName = h.resolveActorNames(c.Request.Context(), u.CreatedBy, u.UpdatedBy)
+	c.JSON(http.StatusOK, gin.H{"data": u})
 }
 
 // ── CreateUser ─────────────────────────────────────────────────────────────
@@ -258,6 +278,7 @@ func (h *handler) CreateUser(c *gin.Context) {
 	}
 	defer tx.Rollback()
 
+	actor := actorUserIDPtr(auditCtx)
 	res, err := h.queries.WithTx(tx).CreateUserAdmin(auditCtx, db.CreateUserAdminParams{
 		Username:  req.Username,
 		FullName:  &fullName,
@@ -267,6 +288,8 @@ func (h *handler) CreateUser(c *gin.Context) {
 		CompanyID: companyID,
 		IsActive:  active,
 		Role:      db.UserRole(req.Role),
+		CreatedBy: actor,
+		UpdatedBy: actor,
 	})
 	if err != nil {
 		log.Printf("CreateUser insert: %v", err)
@@ -395,25 +418,31 @@ func (h *handler) UpdateUser(c *gin.Context) {
 		return
 	}
 
-	var oldValues map[string]any
-	if before, beforeErr := h.queries.GetUserAdmin(ctx, int32(id)); beforeErr == nil {
-		oldValues = map[string]any{
-			"full_name":  before.FullName,
-			"email":      before.Email,
-			"phone":      before.Phone,
-			"role":       string(before.Role),
-			"is_active":  before.IsActive,
-			"company_id": before.CompanyID,
-		}
-	} else if beforeErr != sql.ErrNoRows {
-		log.Printf("UpdateUser read previous user: %v", beforeErr)
+	before, beforeErr := h.queries.GetUserAdmin(ctx, int32(id))
+	if errors.Is(beforeErr, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"detail": ErrUserNotFound})
+		return
+	}
+	if beforeErr != nil {
+		log.Printf("UpdateUser read previous user: %s", sanitizeForLog(beforeErr.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
+		return
+	}
+	oldValues := map[string]any{
+		"full_name":  before.FullName,
+		"email":      before.Email,
+		"phone":      before.Phone,
+		"role":       string(before.Role),
+		"is_active":  before.IsActive,
+		"company_id": before.CompanyID,
 	}
 
 	auditCtx := handlerAuditContext(c)
 	c.Request = c.Request.WithContext(auditCtx)
+	params.UpdatedBy = actorUserIDPtr(auditCtx)
 	tx, err := h.DB.BeginTx(auditCtx, nil)
 	if err != nil {
-		log.Printf("UpdateUser begin tx: %v", err)
+		log.Printf("UpdateUser begin tx: %s", sanitizeForLog(err.Error()))
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
 		return
 	}
@@ -421,13 +450,25 @@ func (h *handler) UpdateUser(c *gin.Context) {
 
 	res, err := h.queries.WithTx(tx).UpdateUserAdmin(auditCtx, params)
 	if err != nil {
-		log.Printf("UpdateUser: %v", err)
+		log.Printf("UpdateUser: %s", sanitizeForLog(err.Error()))
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
 		return
 	}
-	rows, _ := res.RowsAffected()
+	rows, err := res.RowsAffected()
+	if err != nil {
+		log.Printf("UpdateUser rows affected: %s", sanitizeForLog(err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
+		return
+	}
+	// Under MySQL default ClientFoundRows=false, an identical PUT on an existing user
+	// reports 0 affected rows. Commit cleanly as a no-op without a phantom audit entry.
 	if rows == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"detail": ErrUserNotFound})
+		if err := tx.Commit(); err != nil {
+			log.Printf("UpdateUser commit: %s", sanitizeForLog(err.Error()))
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrUpdateUser})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"detail": "updated"})
 		return
 	}
 
@@ -522,7 +563,10 @@ func (h *handler) DeleteUser(c *gin.Context) {
 	}
 	defer tx.Rollback()
 
-	if err := h.queries.WithTx(tx).DeactivateUser(auditCtx, int32(id)); err != nil {
+	if err := h.queries.WithTx(tx).DeactivateUser(auditCtx, db.DeactivateUserParams{
+		UpdatedBy: actorUserIDPtr(auditCtx),
+		ID:        int32(id),
+	}); err != nil {
 		log.Printf("DeleteUser: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": ErrDeleteUser})
 		return
@@ -583,8 +627,9 @@ func (h *handler) AdminResetUserPassword(c *gin.Context) {
 
 	qtx := h.queries.WithTx(tx)
 	res, err := qtx.UpdateUserPassword(auditCtx, db.UpdateUserPasswordParams{
-		Password: string(hash),
-		ID:       int32(id),
+		Password:  string(hash),
+		UpdatedBy: actorUserIDPtr(auditCtx),
+		ID:        int32(id),
 	})
 	if err != nil {
 		log.Printf("AdminResetUserPassword: %v", err)

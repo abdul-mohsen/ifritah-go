@@ -15,7 +15,11 @@ LENGTH(COALESCE(zatca_production_username,'')) as prodLen,
 zatca_registered_at,
 zatca_status,
 zatca_onboarded_at,
-b.name
+b.name,
+config.created_by,
+config.updated_by,
+config.created_at,
+config.updated_at
 FROM branch_zatca_config as config join branches as b on b.id = config.branch_id WHERE branch_id = ? limit 1;
 
 -- name: GetBranchName :one
@@ -28,8 +32,9 @@ SELECT branch_id FROM store WHERE id = ?;
 INSERT INTO branch_zatca_config
 (branch_id, csr_org_identifier, csr_org_unit, csr_org_name,
   csr_country, csr_location, business_category,
-  seller_vat, seller_crn, street, building, district, postal_code, zatca_status)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  seller_vat, seller_crn, street, building, district, postal_code, zatca_status,
+  created_by, updated_by)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
 csr_org_identifier = VALUES(csr_org_identifier),
 csr_org_unit = VALUES(csr_org_unit),
@@ -43,4 +48,5 @@ street = VALUES(street),
 building = VALUES(building),
 district = VALUES(district),
 postal_code = VALUES(postal_code),
-zatca_status = VALUES(zatca_status);
+zatca_status = VALUES(zatca_status),
+updated_by = VALUES(updated_by);

@@ -1,6 +1,6 @@
 -- name: CreateBill :execresult
-  insert into bill (effective_date, payment_due_date, state, discount, store_id, sequence_number, merchant_id, maintenance_cost, note, userName, client_id, user_phone_number, payment_method, branch_id, deliver_date, pos_id, bill_request_id, invoice_uuid)
-  values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  insert into bill (effective_date, payment_due_date, state, discount, store_id, sequence_number, merchant_id, maintenance_cost, note, userName, client_id, user_phone_number, payment_method, branch_id, deliver_date, pos_id, bill_request_id, invoice_uuid, created_by, updated_by)
+  values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetAllBill :many
 SELECT bill.id AS id,
@@ -169,7 +169,8 @@ bill_request_id = ?,
 invoice_uuid = ?,
 request_fingerprint = ?,
 request_fingerprint_version = ?,
-amount_paid = ?
+amount_paid = ?,
+updated_by = ?
 WHERE id = ?;
 
 -- name: GetBillByRequestIdentity :one
@@ -214,4 +215,4 @@ LEFT JOIN articles a ON a.id = bp.product_id
 WHERE bp.bill_id = ?;
 
 -- name: SoftDeleteBill :execresult
-UPDATE bill SET state = -1 WHERE id = ?
+UPDATE bill SET state = -1, updated_by = ? WHERE id = ?;

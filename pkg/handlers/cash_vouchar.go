@@ -120,6 +120,9 @@ type cashVoucherDetail struct {
 	MerchantID           int        `json:"merchant_id"`
 	BranchID             *int       `json:"branch_id"`
 	CreatedBy            int        `json:"created_by"`
+	UpdatedBy            *int32     `json:"updated_by"`
+	CreatedByName        string     `json:"created_by_name,omitempty"`
+	UpdatedByName        string     `json:"updated_by_name,omitempty"`
 	ApprovedBy           *int       `json:"approved_by"`
 	ApprovedAt           *time.Time `json:"approved_at"`
 	CreatedAt            time.Time  `json:"created_at"`
@@ -305,7 +308,7 @@ func (h *handler) GetCashVoucher(c *gin.Context) {
 		       recipient_type, recipient_id, recipient_name,
 		       description, note, bank_name, bank_account, transaction_reference,
 		       store_id, merchant_id, branch_id,
-		       created_by, approved_by, approved_at, created_at, updated_at
+		       created_by, updated_by, approved_by, approved_at, created_at, updated_at
 		FROM cash_voucher
 		WHERE id = ? AND merchant_id = ?
 	`, id, merchantID).Scan(
@@ -314,7 +317,7 @@ func (h *handler) GetCashVoucher(c *gin.Context) {
 		&v.RecipientType, &v.RecipientID, &v.RecipientName,
 		&v.Description, &v.Note, &v.BankName, &v.BankAccount, &v.TransactionReference,
 		&v.StoreID, &v.MerchantID, &v.BranchID,
-		&v.CreatedBy, &v.ApprovedBy, &v.ApprovedAt, &v.CreatedAt, &v.UpdatedAt,
+		&v.CreatedBy, &v.UpdatedBy, &v.ApprovedBy, &v.ApprovedAt, &v.CreatedAt, &v.UpdatedAt,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -326,6 +329,7 @@ func (h *handler) GetCashVoucher(c *gin.Context) {
 		return
 	}
 
+	v.CreatedByName, v.UpdatedByName = h.resolveActorNames(c.Request.Context(), int32PtrFromInt(v.CreatedBy), v.UpdatedBy)
 	c.JSON(http.StatusOK, v)
 }
 
@@ -415,6 +419,7 @@ func (h *handler) CreateCashVoucher(c *gin.Context) {
 		// has not gone through ApproveCashVoucher yet, so there is no
 		// approver to record.
 		ApprovedBy: nil,
+		UpdatedBy:  actorUserIDPtrOrFallback(ctx, merchantID),
 	}
 	result, err := qtx.CreateCashVoucher(c.Request.Context(), arg)
 
@@ -555,14 +560,15 @@ func (h *handler) UpdateCashVoucher(c *gin.Context) {
 			bank_name = ?,
 			bank_account = ?,
 			transaction_reference = ?,
-			store_id = ?
+			store_id = ?,
+			updated_by = ?
 		WHERE id = ? AND merchant_id = ? AND state = 0
 	`,
 		req.VoucherType, effectiveDate, req.Amount, paymentMethod,
 		req.ReferenceType, req.ReferenceID,
 		req.RecipientType, req.RecipientID, req.RecipientName,
 		req.Description, req.Note, req.BankName, req.BankAccount, req.TransactionReference,
-		req.StoreID,
+		req.StoreID, actorNullInt32(ctx),
 		id, merchantID,
 	)
 	if err != nil {
@@ -770,9 +776,9 @@ func (h *handler) ApproveCashVoucher(c *gin.Context) {
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx, `
-		UPDATE cash_voucher SET state = 1, approved_by = ?, approved_at = ?
+		UPDATE cash_voucher SET state = 1, approved_by = ?, approved_at = ?, updated_by = ?
 		WHERE id = ? AND merchant_id = ? AND state = 0
-	`, userID, now, id, merchantID)
+	`, userID, now, actorNullInt32(ctx), id, merchantID)
 	if err != nil {
 		log.Printf("ERROR ApproveCashVoucher update: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في اعتماد السند"})
@@ -861,9 +867,9 @@ func (h *handler) PostCashVoucher(c *gin.Context) {
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx, `
-		UPDATE cash_voucher SET state = 2
+		UPDATE cash_voucher SET state = 2, updated_by = ?
 		WHERE id = ? AND merchant_id = ? AND state = 1
-	`, id, merchantID)
+	`, actorNullInt32(ctx), id, merchantID)
 	if err != nil {
 		log.Printf("ERROR PostCashVoucher update: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "خطأ في ترحيل السند"})

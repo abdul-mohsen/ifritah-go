@@ -1,9 +1,13 @@
 package handlers
 
 import (
+	"database/sql"
+	"errors"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 )
@@ -11,6 +15,11 @@ import (
 type CompanyResponse struct {
 	Id   int    `json:"id"`
 	Name string `json:"name"`
+}
+
+type companyDetailResponse struct {
+	db.GetCompanyByIDRow
+	UpdatedByName string `json:"updated_by_name,omitempty"`
 }
 
 func (h *handler) GetAllCompanies(c *gin.Context) {
@@ -50,17 +59,27 @@ func (h *handler) getUserCompany(c *gin.Context) int {
 
 func (h *handler) GetCompany(c *gin.Context) {
 	cid := h.getUserCompany(c)
+	if cid == 0 {
+		return
+	}
 	row, err := h.queries.GetCompanyByID(c.Request.Context(), int32(cid))
 	if err != nil {
 		log.Printf("GetCompany: %v", err)
 		c.JSON(404, gin.H{"detail": "company not found"})
 		return
 	}
-	c.JSON(200, row)
+	_, updatedByName := h.resolveActorNames(c.Request.Context(), nil, row.UpdatedBy)
+	c.JSON(200, companyDetailResponse{
+		GetCompanyByIDRow: row,
+		UpdatedByName:     updatedByName,
+	})
 }
 
 func (h *handler) UpdateCompany(c *gin.Context) {
 	cid := h.getUserCompany(c)
+	if cid == 0 {
+		return
+	}
 	var req struct {
 		Name   string `json:"name"`
 		NameAr string `json:"name_ar" binding:"required"`
@@ -70,10 +89,66 @@ func (h *handler) UpdateCompany(c *gin.Context) {
 		c.JSON(400, gin.H{"detail": "name_ar is required"})
 		return
 	}
-	if err := h.queries.UpdateCompany(c.Request.Context(),
-		db.UpdateCompanyParams{Name: req.Name, NameAr: &req.NameAr, ID: int32(cid)}); err != nil {
+
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("UpdateCompany begin tx: %v", err)
 		c.JSON(500, gin.H{"detail": "update failed"})
 		return
 	}
+	defer tx.Rollback()
+	qtx := h.queries.WithTx(tx)
+
+	var oldValues map[string]any
+	if prev, prevErr := qtx.GetCompanyByID(ctx, int32(cid)); prevErr == nil {
+		oldValues = map[string]any{
+			"name":    prev.Name,
+			"name_ar": prev.NameAr,
+		}
+	} else if !errors.Is(prevErr, sql.ErrNoRows) {
+		log.Printf("UpdateCompany read previous company: %s", sanitizeForLog(prevErr.Error()))
+	}
+
+	res, err := qtx.UpdateCompany(ctx, db.UpdateCompanyParams{
+		Name:      req.Name,
+		NameAr:    &req.NameAr,
+		UpdatedBy: actorUserIDPtr(ctx),
+		ID:        int32(cid),
+	})
+	if err != nil {
+		c.JSON(500, gin.H{"detail": "update failed"})
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		c.JSON(500, gin.H{"detail": "update failed"})
+		return
+	}
+	if affected > 0 {
+		if err := audit.Record(ctx, tx, audit.Entry{
+			EntityType: "company",
+			EntityID:   strconv.Itoa(cid),
+			Action:     "update",
+			OldValues:  oldValues,
+			NewValues: map[string]any{
+				"name":    req.Name,
+				"name_ar": req.NameAr,
+			},
+		}); err != nil {
+			log.Printf("UpdateCompany audit: %s", sanitizeForLog(err.Error()))
+			c.JSON(500, gin.H{"detail": "update failed"})
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		log.Printf("UpdateCompany commit: %s", sanitizeForLog(err.Error()))
+		c.JSON(500, gin.H{"detail": "update failed"})
+		return
+	}
+
 	c.JSON(200, gin.H{"detail": "success"})
 }

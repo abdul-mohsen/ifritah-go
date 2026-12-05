@@ -391,6 +391,7 @@ func (h *handler) MarkBillReceived(c *gin.Context) {
 		ID:         uint64(billID),
 		MerchantID: merchantID,
 		ReceivedBy: &userID32, // received_by is INT FK to user.id (see migration)
+		UpdatedBy:  actorUserIDPtrOrFallback(ctx, userID32),
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to mark as received"})
@@ -448,6 +449,7 @@ func (h *handler) UnmarkBillReceived(c *gin.Context) {
 	res, err := h.queries.WithTx(tx).UnmarkPurchaseBillReceived(ctx, db.UnmarkPurchaseBillReceivedParams{
 		ID:         uint64(billID),
 		MerchantID: merchantID,
+		UpdatedBy:  actorUserIDPtrOrFallback(ctx, merchantID),
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to clear receipt status"})

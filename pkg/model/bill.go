@@ -144,6 +144,12 @@ type Bill struct {
 	PaymentMethod                int32                 `json:"payment_method"`
 	BranchID                     *uint32               `json:"branch_id"`
 	DeliverDate                  *time.Time            `json:"deliver_date"`
-	CreditID                     *uint64
+	CreatedBy                    *int32                `json:"created_by"`
+	UpdatedBy                    *int32                `json:"updated_by"`
+	CreatedByName                string                `json:"created_by_name,omitempty"`
+	UpdatedByName                string                `json:"updated_by_name,omitempty"`
+	CreatedAt                    time.Time             `json:"created_at"`
+	UpdatedAt                    time.Time             `json:"updated_at"`
+	CreditID                     *uint64               `json:"credit_note_id,omitempty"`
 	CommercialRegistrationNumber string
 }

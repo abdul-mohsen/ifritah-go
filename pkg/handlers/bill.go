@@ -327,6 +327,7 @@ func (h *handler) getBillDetailByID(ctx context.Context, id uint64, scope billVi
 			client = &Client
 		}
 	}
+	createdByName, updatedByName := h.resolveActorNames(ctx, bill.CreatedBy, bill.UpdatedBy)
 	return model.Bill{
 		Id:                           bill.ID,
 		EffectiveDate:                bill.EffectiveDate,
@@ -364,6 +365,12 @@ func (h *handler) getBillDetailByID(ctx context.Context, id uint64, scope billVi
 		PaymentMethod: bill.PaymentMethod,
 		DeliverDate:   bill.DeliverDate,
 		BranchID:      bill.BranchID,
+		CreatedBy:     bill.CreatedBy,
+		UpdatedBy:     bill.UpdatedBy,
+		CreatedByName: createdByName,
+		UpdatedByName: updatedByName,
+		CreatedAt:     bill.CreatedAt,
+		UpdatedAt:     bill.UpdatedAt,
 	}, xProducts, nil
 
 }
@@ -484,6 +491,12 @@ func buildBillInvoice(bill model.Bill, products []model.BillProductResponse) inv
 		Build()
 }
 
+type creditBillDetailResponse struct {
+	db.GetCreditBillByIDRow
+	CreatedByName string `json:"created_by_name,omitempty"`
+	UpdatedByName string `json:"updated_by_name,omitempty"`
+}
+
 func (h *handler) GetBillCreditDetail(c *gin.Context) {
 
 	scope, ok := h.requireBillScope(c)
@@ -508,7 +521,12 @@ func (h *handler) GetBillCreditDetail(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, bill)
+	createdByName, updatedByName := h.resolveActorNames(c.Request.Context(), bill.CreatedBy, bill.UpdatedBy)
+	c.JSON(http.StatusOK, creditBillDetailResponse{
+		GetCreditBillByIDRow: bill,
+		CreatedByName:        createdByName,
+		UpdatedByName:        updatedByName,
+	})
 }
 
 func langBuilder(arabic bool) *invoice.Builder {
@@ -656,7 +674,10 @@ func (h *handler) DeleteBillDetail(c *gin.Context) {
 	}
 
 	// Soft-delete the bill
-	res, err := qtx.SoftDeleteBill(ctx, billID)
+	res, err := qtx.SoftDeleteBill(ctx, db.SoftDeleteBillParams{
+		UpdatedBy: actorUserIDPtrOrFallback(ctx, int32(userSession.id)),
+		ID:        billID,
+	})
 	if err != nil {
 		c.AbortWithError(http.StatusBadRequest, err)
 		return

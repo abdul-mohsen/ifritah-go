@@ -1,19 +1,28 @@
 package handlers
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
+	"ifritah/web-service-gin/pkg/audit"
 	db "ifritah/web-service-gin/pkg/db/gen"
 	"ifritah/web-service-gin/pkg/model"
 	"ifritah/web-service-gin/pkg/pagination"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 	"github.com/shopspring/decimal"
 )
+
+type clientDetailResponse struct {
+	db.Client
+	CreatedByName string `json:"created_by_name,omitempty"`
+	UpdatedByName string `json:"updated_by_name,omitempty"`
+}
 
 func (h *handler) GetClient(c *gin.Context) {
 	// user := GetSessionInfo(c)
@@ -29,7 +38,12 @@ func (h *handler) GetClient(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, res)
+	createdByName, updatedByName := h.resolveActorNames(c.Request.Context(), res.CreatedBy, res.UpdatedBy)
+	c.JSON(http.StatusOK, clientDetailResponse{
+		Client:        res,
+		CreatedByName: createdByName,
+		UpdatedByName: updatedByName,
+	})
 
 }
 
@@ -118,6 +132,24 @@ type CreateClientRequest struct {
 	CommercialRegistration *string          `json:"commercial_registration"`
 }
 
+func clientAuditValues(name string, companyName, email, phone, address *string, vatNumber string, number, bankAccount *string, preferredPaymentMethod int8, creditLimit decimal.Decimal, paymentTermsDays int32, shortAddress, commercialRegistration *string) map[string]any {
+	return map[string]any{
+		"name":                     name,
+		"company_name":             companyName,
+		"email":                    email,
+		"phone":                    phone,
+		"address":                  address,
+		"vat_number":               vatNumber,
+		"number":                   number,
+		"bank_account":             bankAccount,
+		"preferred_payment_method": preferredPaymentMethod,
+		"credit_limit":             creditLimit.StringFixed(2),
+		"payment_terms_days":       paymentTermsDays,
+		"short_address":            shortAddress,
+		"commercial_registration":  commercialRegistration,
+	}
+}
+
 func (h *handler) CreateClient(c *gin.Context) {
 
 	var request CreateClientRequest
@@ -128,6 +160,19 @@ func (h *handler) CreateClient(c *gin.Context) {
 	if request.CreditLimit == nil {
 		request.CreditLimit = &decimal.Zero
 	}
+
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	actor := actorUserIDPtr(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	defer tx.Rollback()
+	qtx := h.queries.WithTx(tx)
+
 	query := db.CreateClientParams{
 		Name:                   request.Name,
 		CompanyName:            request.CompanyName,
@@ -142,15 +187,47 @@ func (h *handler) CreateClient(c *gin.Context) {
 		PaymentTermsDays:       request.PaymentTermsDays,
 		ShortAddress:           request.ShortAddress,
 		CommercialRegistration: request.CommercialRegistration,
+		CreatedBy:              actor,
+		UpdatedBy:              actor,
 	}
 
-	err := h.queries.CreateClient(c.Request.Context(), query)
+	res, err := qtx.CreateClient(ctx, query)
 	if err != nil {
 		if IsDuplicate(err) {
 			c.JSON(http.StatusBadRequest, fmt.Errorf("Client vat number already exists in this store"))
 		} else {
 			c.AbortWithError(http.StatusInternalServerError, err)
 		}
+		return
+	}
+
+	clientID, err := res.LastInsertId()
+	if err != nil || clientID <= 0 {
+		if err != nil {
+			log.Printf("CreateClient last insert id: %s", sanitizeForLog(err.Error()))
+			c.AbortWithError(http.StatusInternalServerError, err)
+			return
+		}
+		c.AbortWithError(http.StatusInternalServerError, errors.New("CreateClient: missing inserted client ID"))
+		return
+	}
+	if err := audit.Record(ctx, tx, audit.Entry{
+		EntityType: "client",
+		EntityID:   strconv.FormatInt(clientID, 10),
+		Action:     "create",
+		NewValues: clientAuditValues(
+			request.Name, request.CompanyName, request.Email, request.Phone, request.Address,
+			request.VatNumber, request.Number, request.BankAccount, request.PreferredPaymentMethod,
+			*request.CreditLimit, request.PaymentTermsDays, request.ShortAddress, request.CommercialRegistration,
+		),
+	}); err != nil {
+		log.Printf("CreateClient audit: %s", sanitizeForLog(err.Error()))
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
 
@@ -174,6 +251,29 @@ func (h *handler) UpdateClient(c *gin.Context) {
 		request.CreditLimit = &decimal.Zero
 	}
 
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	actor := actorUserIDPtr(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	defer tx.Rollback()
+	qtx := h.queries.WithTx(tx)
+
+	var oldValues map[string]any
+	if prev, prevErr := qtx.GetClientByID(ctx, id); prevErr == nil {
+		oldValues = clientAuditValues(
+			prev.Name, prev.CompanyName, prev.Email, prev.Phone, prev.Address,
+			prev.VatNumber, prev.Number, prev.BankAccount, prev.PreferredPaymentMethod,
+			prev.CreditLimit, prev.PaymentTermsDays, prev.ShortAddress, prev.CommercialRegistration,
+		)
+	} else if !errors.Is(prevErr, sql.ErrNoRows) {
+		log.Printf("UpdateClient read previous client: %s", sanitizeForLog(prevErr.Error()))
+	}
+
 	query := db.UpdateClientParams{
 		Name:                   request.Name,
 		CompanyName:            request.CompanyName,
@@ -189,9 +289,37 @@ func (h *handler) UpdateClient(c *gin.Context) {
 		PaymentTermsDays:       request.PaymentTermsDays,
 		ShortAddress:           request.ShortAddress,
 		CommercialRegistration: request.CommercialRegistration,
+		UpdatedBy:              actor,
 	}
-	err = h.queries.UpdateClient(c.Request.Context(), query)
+	res, err := qtx.UpdateClient(ctx, query)
 	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	if affected > 0 {
+		if err := audit.Record(ctx, tx, audit.Entry{
+			EntityType: "client",
+			EntityID:   strconv.FormatUint(uint64(id), 10),
+			Action:     "update",
+			OldValues:  oldValues,
+			NewValues: clientAuditValues(
+				request.Name, request.CompanyName, request.Email, request.Phone, request.Address,
+				request.VatNumber, request.Number, request.BankAccount, request.PreferredPaymentMethod,
+				*request.CreditLimit, request.PaymentTermsDays, request.ShortAddress, request.CommercialRegistration,
+			),
+		}); err != nil {
+			log.Printf("UpdateClient audit: %s", sanitizeForLog(err.Error()))
+			c.AbortWithError(http.StatusInternalServerError, err)
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
@@ -207,8 +335,45 @@ func (h *handler) DeleteClient(c *gin.Context) {
 		return
 	}
 
-	err = h.queries.DeleteClient(c.Request.Context(), id)
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+
+	tx, err := h.DB.BeginTx(ctx, nil)
 	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	defer tx.Rollback()
+	qtx := h.queries.WithTx(tx)
+
+	res, err := qtx.DeleteClient(ctx, db.DeleteClientParams{
+		UpdatedBy: actorUserIDPtr(ctx),
+		ID:        id,
+	})
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		c.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	if affected > 0 {
+		if err := audit.Record(ctx, tx, audit.Entry{
+			EntityType: "client",
+			EntityID:   strconv.FormatUint(uint64(id), 10),
+			Action:     "delete",
+			OldValues:  map[string]any{"is_deleted": false},
+			NewValues:  map[string]any{"is_deleted": true},
+		}); err != nil {
+			log.Printf("DeleteClient audit: %s", sanitizeForLog(err.Error()))
+			c.AbortWithError(http.StatusInternalServerError, err)
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}

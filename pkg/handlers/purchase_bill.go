@@ -38,6 +38,7 @@ func (h *handler) getPurchaseBills(c *gin.Context, args db.GetAllPurchaseBillPar
 type purchaseBillSetup struct {
 	request        model.AddPurchaseBillRequest
 	session        userSession
+	actorID        *int32
 	paymentDueDate *time.Time
 	effectiveDate  time.Time
 	tx             *sql.Tx
@@ -66,14 +67,18 @@ func (h *handler) beginPurchaseBillTx(c *gin.Context, defaultState int32) (*purc
 	if req.EffectiveDate != nil {
 		eff = *req.EffectiveDate
 	}
-	tx, err := h.DB.BeginTx(c.Request.Context(), nil) //NOSONAR — caller defers tx.Rollback after consuming setup
+	ctx := handlerAuditContext(c)
+	c.Request = c.Request.WithContext(ctx)
+	tx, err := h.DB.BeginTx(ctx, nil) //NOSONAR — caller defers tx.Rollback after consuming setup
 	if err != nil {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return nil, false
 	}
+	session := GetSessionInfo(c)
 	return &purchaseBillSetup{
 		request:        req,
-		session:        GetSessionInfo(c),
+		session:        session,
+		actorID:        actorUserIDPtrOrFallback(ctx, int32(session.id)),
 		paymentDueDate: req.PaymentDueDate,
 		effectiveDate:  eff,
 		tx:             tx,
@@ -134,6 +139,7 @@ func updatePurchaseBillParams(request model.AddPurchaseBillRequest, setup *purch
 		ID:                     id,
 		PaymentMethod:          request.PaymentMethod,
 		DeliverDate:            request.DeliverDate,
+		UpdatedBy:              setup.actorID,
 	}
 }
 
@@ -150,6 +156,8 @@ func addPurchaseBillParams(request model.AddPurchaseBillRequest, setup *purchase
 		PdfLink:                request.PDFLink,
 		PaymentMethod:          request.PaymentMethod,
 		DeliverDate:            request.DeliverDate,
+		CreatedBy:              setup.actorID,
+		UpdatedBy:              setup.actorID,
 	}
 }
 
@@ -452,12 +460,13 @@ func updatePurchaseInventoryProduct(tx *db.Queries, c *gin.Context, product mode
 	if canOverridePrice && product.SellingPrice != nil {
 		price = *product.SellingPrice
 	}
-	if err := tx.UpdateProduct(c.Request.Context(), db.UpdateProductParams{
+	if _, err := tx.UpdateProduct(c.Request.Context(), db.UpdateProductParams{
 		ID:          existing.ID,
 		Quantity:    quantity,
 		Price:       price,
 		CostPrice:   product.CostPrice,
 		ShelfNumber: shelfNumber,
+		UpdatedBy:   actorUserIDPtr(c.Request.Context()),
 	}); err != nil {
 		return nil, fmt.Errorf("update store product %d: %w", existing.ID, err)
 	}
@@ -471,6 +480,7 @@ func createPurchaseInventoryProduct(h *handler, tx *db.Queries, c *gin.Context, 
 	if !recordStockMovement {
 		quantity = product.Quantity
 	}
+	actor := actorUserIDPtr(c.Request.Context())
 	result, err := tx.AddProduct(c.Request.Context(), db.AddProductParams{
 		ArticleID:   nil,
 		Quantity:    quantity,
@@ -479,6 +489,8 @@ func createPurchaseInventoryProduct(h *handler, tx *db.Queries, c *gin.Context, 
 		ShelfNumber: product.ShelfNumber,
 		StoreID:     storeID,
 		Name:        &product.Name,
+		CreatedBy:   actor,
+		UpdatedBy:   actor,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create store product %q: %w", product.Name, err)
@@ -637,6 +649,7 @@ func (h *handler) GetPurchaseBillDetail(c *gin.Context) {
 		*b.PdfLink = "/api/v2/files/" + *b.PdfLink
 	}
 
+	createdByName, updatedByName := h.resolveActorNames(c.Request.Context(), b.CreatedBy, b.UpdatedBy)
 	bill := model.PurchaseBill{
 		Id:                     b.ID,
 		SupplierId:             b.SupplierID,
@@ -654,6 +667,12 @@ func (h *handler) GetPurchaseBillDetail(c *gin.Context) {
 		Total:                  b.Total.Round(2).String(),
 		PDFLink:                b.PdfLink,
 		Attachments:            attachments,
+		CreatedBy:              b.CreatedBy,
+		UpdatedBy:              b.UpdatedBy,
+		CreatedByName:          createdByName,
+		UpdatedByName:          updatedByName,
+		CreatedAt:              b.CreatedAt,
+		UpdatedAt:              b.UpdatedAt,
 	}
 	c.JSON(http.StatusOK, bill)
 }
@@ -705,7 +724,10 @@ func (h *handler) DeletePurchaseBillDetail(c *gin.Context) {
 	}
 
 	// Soft-delete the purchase bill
-	res, err := qtx.SoftDeletePurchaseBill(ctx, pbID)
+	res, err := qtx.SoftDeletePurchaseBill(ctx, db.SoftDeletePurchaseBillParams{
+		UpdatedBy: actorUserIDPtrOrFallback(ctx, int32(userSession.id)),
+		ID:        pbID,
+	})
 	if err != nil {
 		c.AbortWithError(http.StatusBadRequest, err)
 		return
